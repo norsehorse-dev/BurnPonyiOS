@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>BurnPony Note</title>
+<!--
+  This is the entire BurnPony viewer. No frameworks, no analytics, no
+  cookies, no external requests: the only network calls this page ever makes
+  are to this same server (fetching the encrypted note when you tap Reveal,
+  and sending an abuse report if you file one). The decryption key lives in
+  the part of the URL after the #, which your browser never sends to any
+  server. Decryption happens here, in your browser, using the WebCrypto API
+  built into it. The BP_STRINGS block below is translations, nothing more.
+-->
+<style>
+  :root { --bg:#050408; --panel:#14121A; --ink:#FFF0DD; --dim:#AFA294; --accent:#F67529; --accent2:#EB2F33; --danger:#EB2F33; --line:#262331; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--ink); font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  main { flex:1; width:100%; max-width:640px; margin:0 auto; padding:28px 18px; }
+  .brand { font-weight:700; font-size:15px; color:var(--dim); letter-spacing:.02em; margin-bottom:18px; }
+  .brand b { color:var(--accent); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:22px; }
+  h1 { font-size:19px; margin:0 0 10px; }
+  p { margin:0 0 12px; color:var(--dim); font-size:14px; }
+  p:last-child { margin-bottom:0; }
+  button { width:100%; background:linear-gradient(180deg, var(--accent), var(--accent2)); color:#1A0E08; border:0; border-radius:9px; padding:13px 18px; font-size:16px; font-weight:700; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--dim); border:1px solid var(--line); font-weight:600; background-image:none; }
+  button:disabled { opacity:.45; cursor:default; }
+  input, textarea { width:100%; background:#0B0A10; color:var(--ink); border:1px solid var(--line); border-radius:9px; padding:12px; font-size:16px; margin-bottom:12px; }
+  textarea { min-height:70px; resize:vertical; font-family:inherit; }
+  .notice { display:flex; gap:8px; align-items:flex-start; font-size:13px; color:var(--dim); border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:14px; }
+  .notice.receipt { color:var(--accent); border-color:#54321E; }
+  .err { color:var(--danger); font-size:14px; margin:0 0 12px; }
+  pre#note { background:#0B0A10; border:1px solid var(--line); border-radius:9px; padding:14px; white-space:pre-wrap; word-break:break-word; font:15px/1.5 ui-monospace,Menlo,monospace; color:var(--ink); margin:0 0 14px; min-height:52px; }
+  .countdown { font-size:13px; color:var(--accent); margin:0 0 12px; }
+  .row { display:flex; gap:10px; }
+  .row button { flex:1; }
+  footer { width:100%; max-width:640px; margin:0 auto; padding:0 18px 26px; font-size:12px; color:var(--dim); }
+  footer a { color:var(--dim); }
+  footer .links { display:flex; gap:14px; align-items:center; }
+  footer select { margin-left:auto; background:#0B0A10; color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:3px 6px; font-size:12px; }
+  details { margin-bottom:10px; }
+  summary { cursor:pointer; color:var(--dim); }
+  #reportBox { margin-top:12px; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><b>Burn</b>Pony &middot; <span id="tagline">private note</span></div>
+
+  <div class="card hidden" id="stateIncomplete">
+    <h1 id="incompleteH1"></h1>
+    <p id="incompleteP"></p>
+  </div>
+
+  <div class="card hidden" id="stateWarning">
+    <h1 id="warningH1"></h1>
+    <p id="warningP"></p>
+    <div class="notice" id="destroyNotice"></div>
+    <div class="notice receipt hidden" id="receiptPre"></div>
+    <div id="pwPre" class="hidden">
+      <p id="pwPreP"></p>
+      <input type="password" id="pwInput" autocomplete="off">
+    </div>
+    <p class="err hidden" id="warnErr"></p>
+    <button id="revealBtn"></button>
+  </div>
+
+  <div class="card hidden" id="stateLoading">
+    <h1 id="loadingH1"></h1>
+    <p id="loadingP"></p>
+  </div>
+
+  <div class="card hidden" id="stateGone">
+    <h1 id="goneH1"></h1>
+    <p id="goneP"></p>
+  </div>
+
+  <div class="card hidden" id="stateNetwork">
+    <h1 id="networkH1"></h1>
+    <p id="networkP"></p>
+    <button id="retryBtn" class="secondary"></button>
+  </div>
+
+  <div class="card hidden" id="statePassword">
+    <h1 id="passwordH1"></h1>
+    <p id="passwordP"></p>
+    <input type="password" id="pwInput2" autocomplete="off">
+    <p class="err hidden" id="pwErr"></p>
+    <button id="decryptBtn"></button>
+  </div>
+
+  <div class="card hidden" id="stateRevealed">
+    <div class="notice receipt hidden" id="receiptPost"></div>
+    <pre id="note"></pre>
+    <p class="countdown hidden" id="countdown"></p>
+    <div class="row">
+      <button id="copyBtn" class="secondary"></button>
+    </div>
+  </div>
+
+  <div class="card hidden" id="stateHidden">
+    <h1 id="hiddenH1"></h1>
+    <p id="hiddenP"></p>
+  </div>
+</main>
+
+<footer>
+  <details>
+    <summary id="howSummary"></summary>
+    <p id="howBody"></p>
+  </details>
+  <div class="links">
+    <a id="getAppLink" href="https://burnpony.app" target="_blank" rel="noopener"></a>
+    <a id="reportLink" href="#"></a>
+    <a id="termsLink" href="/terms"></a>
+    <select id="langSelect">
+      <option value="en">English</option>
+      <option value="de">Deutsch</option>
+      <option value="es">Español</option>
+      <option value="fr">Français</option>
+      <option value="it">Italiano</option>
+      <option value="ja">日本語</option>
+      <option value="pt-BR">Português (Brasil)</option>
+      <option value="ru">Русский</option>
+      <option value="zh-Hans">简体中文</option>
+    </select>
+  </div>
+  <div id="reportBox" class="hidden">
+    <textarea id="reportReason"></textarea>
+    <button id="reportSend" class="secondary"></button>
+    <p id="reportDone" class="hidden"></p>
+  </div>
+</footer>
+
+<script>
+const BP_INFO = "BurnPony-v1-key";
+const BP_PBKDF2_ITERATIONS = 600000;
+
+function bpB64Decode(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bpB64Encode(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function bpFragmentDecode(fragment) {
+  let s = fragment.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4 !== 0) s += "=";
+  const key = bpB64Decode(s);
+  if (key.length !== 32) throw new Error("bad key length");
+  return key;
+}
+
+function bpFragmentEncode(keyBytes) {
+  return bpB64Encode(keyBytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function bpCanonicalPassword(password) {
+  return password.normalize("NFC").replace(/^[\s\uFEFF]+|[\s\uFEFF]+$/g, "");
+}
+
+async function bpDeriveKey(fragmentKey, salt, password) {
+  let ikm = fragmentKey;
+  if (password !== null && password !== undefined) {
+    const pwKey = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(bpCanonicalPassword(password)), "PBKDF2", false, ["deriveBits"]);
+    const stretched = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt: salt, iterations: BP_PBKDF2_ITERATIONS },
+      pwKey, 256));
+    const combined = new Uint8Array(64);
+    combined.set(fragmentKey, 0);
+    combined.set(stretched, 32);
+    ikm = combined;
+  }
+  const hkdfKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: salt, info: new TextEncoder().encode(BP_INFO) },
+    hkdfKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function bpEncrypt(text, autoHideSeconds, fragmentKey, salt, nonce, password) {
+  const payload = JSON.stringify({ v: 1, t: text, ah: autoHideSeconds });
+  const key = await bpDeriveKey(fragmentKey, salt, password);
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce }, key, new TextEncoder().encode(payload)));
+  return {
+    v: 1,
+    pw: password !== null && password !== undefined,
+    salt: bpB64Encode(salt),
+    nonce: bpB64Encode(nonce),
+    ct: bpB64Encode(ct)
+  };
+}
+
+async function bpDecrypt(envelope, fragmentKey, password) {
+  if (envelope.v !== 1) throw new Error("unsupported envelope version");
+  const salt = bpB64Decode(envelope.salt);
+  const nonce = bpB64Decode(envelope.nonce);
+  const ct = bpB64Decode(envelope.ct);
+  const key = await bpDeriveKey(fragmentKey, salt, envelope.pw ? password : null);
+  const pt = new Uint8Array(await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: nonce }, key, ct));
+  const payload = JSON.parse(new TextDecoder().decode(pt));
+  if (payload.v !== 1) throw new Error("unsupported payload version");
+  return payload;
+}
+
+</script>
+
+<script>
+const BP_STRINGS = {
+  "en": {
+    tagline: "private note",
+    incompleteH1: "This link is incomplete",
+    incompleteP: "The part of the link after the # is the decryption key, and it is missing or damaged. Ask the sender to share the complete link. Without it, the note cannot be read by anyone, including this server.",
+    warningH1: "You have received a private note",
+    warningP: "Encrypted on the sender's device. The key is in your link; this server cannot read it.",
+    destroyNotice: "Self-destructs. It may open only once, so reveal when you're ready.",
+    receiptPre: "The sender will be notified when this note is opened.",
+    pwPreP: "The sender protected this note with a passphrase and should have given it to you separately.",
+    pwPlaceholder: "Passphrase",
+    revealBtn: "Reveal Note",
+    loadingH1: "Fetching\u2026",
+    loadingP: "Downloading the encrypted note.",
+    goneH1: "This note is not available",
+    goneP: "It may have been read and destroyed, burned by the sender, expired, or the link may be wrong. For your privacy and the sender's, this page cannot tell which.",
+    networkH1: "Connection problem",
+    networkP: "The encrypted note could not be downloaded. Check your connection and try again.",
+    retryBtn: "Try Again",
+    passwordH1: "Passphrase needed",
+    passwordP: "This note is protected with a passphrase the sender should have given you separately. Guessing happens only on your device and does not use up views.",
+    pwErr: "That passphrase does not unlock this note. Check it and try again.",
+    unlockBtn: "Unlock",
+    unlocking: "Unlocking\u2026",
+    receiptPost: "The sender was notified when you opened this note.",
+    countdown: "Auto-hides in {s}s. Hiding clears the screen; it cannot prevent copies made while visible.",
+    copyBtn: "Copy Text",
+    copied: "Copied",
+    copyFailed: "Copy failed - select the text manually",
+    hiddenH1: "Note hidden",
+    hiddenP: "The sender set this note to clear from the screen after a countdown. Hiding keeps the note from lingering on a visible screen; it is not protection against copies made while it was visible. Reload the link to try again, but if the view limit is used up, the note is gone.",
+    howSummary: "How this works, honestly",
+    howBody: "Notes are encrypted with AES-256-GCM before upload. The key travels only in the URL fragment (after the #), which browsers do not transmit. An optional passphrase is stretched with PBKDF2 on your device and mixed into the key. The server stores ciphertext it cannot decrypt and deletes it when views run out or time expires. Limits worth knowing: whoever has the full link (and passphrase, if set) can read the note, and a recipient can always copy or photograph a note while it is visible. Self-destruction limits future access; it does not control the moment of reading. You can audit this entire page with View Source.",
+    reportLink: "Report abuse",
+    termsLink: "Terms",
+    reportPlaceholder: "Optional: what is wrong with this note?",
+    reportSend: "Send report",
+    reportDone: "Report received. Thank you.",
+    getApp: "Get BurnPony",
+  },
+  "de": {
+    tagline: "private Notiz",
+    incompleteH1: "Dieser Link ist unvollst\u00e4ndig",
+    incompleteP: "Der Teil des Links nach dem # ist der Entschl\u00fcsselungsschl\u00fcssel, und er fehlt oder ist besch\u00e4digt. Bitte den Absender, den vollst\u00e4ndigen Link zu teilen. Ohne ihn kann niemand die Notiz lesen, auch dieser Server nicht.",
+    warningH1: "Du hast eine private Notiz erhalten",
+    warningP: "Auf dem Ger\u00e4t des Absenders verschl\u00fcsselt. Der Schl\u00fcssel steckt in deinem Link; dieser Server kann nichts lesen.",
+    destroyNotice: "Zerst\u00f6rt sich selbst. M\u00f6glicherweise nur einmal lesbar; \u00f6ffne sie, wenn du bereit bist.",
+    receiptPre: "Der Absender wird benachrichtigt, wenn diese Notiz ge\u00f6ffnet wird.",
+    pwPreP: "Der Absender hat diese Notiz mit einer Passphrase gesch\u00fctzt und sollte sie dir separat mitgeteilt haben.",
+    pwPlaceholder: "Passphrase",
+    revealBtn: "Notiz anzeigen",
+    loadingH1: "Wird geladen\u2026",
+    loadingP: "Die verschl\u00fcsselte Notiz wird heruntergeladen.",
+    goneH1: "Diese Notiz ist nicht verf\u00fcgbar",
+    goneP: "Sie wurde m\u00f6glicherweise gelesen und zerst\u00f6rt, vom Absender verbrannt, ist abgelaufen, oder der Link ist falsch. Zum Schutz deiner Privatsph\u00e4re und der des Absenders kann diese Seite nicht sagen, was zutrifft.",
+    networkH1: "Verbindungsproblem",
+    networkP: "Die verschl\u00fcsselte Notiz konnte nicht heruntergeladen werden. Pr\u00fcfe deine Verbindung und versuche es erneut.",
+    retryBtn: "Erneut versuchen",
+    passwordH1: "Passphrase erforderlich",
+    passwordP: "Diese Notiz ist mit einer Passphrase gesch\u00fctzt, die dir der Absender separat mitgeteilt haben sollte. Das Raten passiert nur auf deinem Ger\u00e4t und verbraucht keine Ansichten.",
+    pwErr: "Diese Passphrase entsperrt die Notiz nicht. Pr\u00fcfe sie und versuche es erneut.",
+    unlockBtn: "Entsperren",
+    unlocking: "Wird entsperrt\u2026",
+    receiptPost: "Der Absender wurde benachrichtigt, als du diese Notiz ge\u00f6ffnet hast.",
+    countdown: "Wird in {s} s ausgeblendet. Das Ausblenden leert den Bildschirm; Kopien w\u00e4hrend der Anzeige kann es nicht verhindern.",
+    copyBtn: "Text kopieren",
+    copied: "Kopiert",
+    copyFailed: "Kopieren fehlgeschlagen - Text bitte manuell markieren",
+    hiddenH1: "Notiz ausgeblendet",
+    hiddenP: "Der Absender hat eingestellt, dass diese Notiz nach einem Countdown vom Bildschirm verschwindet. Das Ausblenden verhindert, dass die Notiz sichtbar liegen bleibt; es sch\u00fctzt nicht vor Kopien, die w\u00e4hrend der Anzeige gemacht wurden. Lade den Link neu, um es erneut zu versuchen. Ist das Ansichtslimit aufgebraucht, ist die Notiz weg.",
+    howSummary: "Wie das hier ehrlich funktioniert",
+    howBody: "Notizen werden vor dem Hochladen mit AES-256-GCM verschl\u00fcsselt. Der Schl\u00fcssel reist nur im URL-Fragment (nach dem #), das Browser nicht \u00fcbertragen. Eine optionale Passphrase wird auf deinem Ger\u00e4t mit PBKDF2 gestreckt und in den Schl\u00fcssel eingemischt. Der Server speichert Chiffretext, den er nicht entschl\u00fcsseln kann, und l\u00f6scht ihn, wenn die Ansichten aufgebraucht sind oder die Zeit abl\u00e4uft. Wichtige Grenzen: Wer den vollst\u00e4ndigen Link (und die Passphrase, falls gesetzt) hat, kann die Notiz lesen, und ein Empf\u00e4nger kann eine sichtbare Notiz immer kopieren oder fotografieren. Selbstzerst\u00f6rung begrenzt den k\u00fcnftigen Zugriff; den Moment des Lesens kontrolliert sie nicht. Du kannst diese gesamte Seite \u00fcber die Quelltextansicht pr\u00fcfen.",
+    reportLink: "Missbrauch melden",
+    termsLink: "Nutzungsbedingungen",
+    reportPlaceholder: "Optional: Was stimmt mit dieser Notiz nicht?",
+    reportSend: "Meldung senden",
+    reportDone: "Meldung erhalten. Danke.",
+    getApp: "BurnPony holen",
+  },
+  "es": {
+    tagline: "nota privada",
+    incompleteH1: "Este enlace est\u00e1 incompleto",
+    incompleteP: "La parte del enlace despu\u00e9s del # es la clave de descifrado, y falta o est\u00e1 da\u00f1ada. Pide al remitente que comparta el enlace completo. Sin \u00e9l, nadie puede leer la nota, ni siquiera este servidor.",
+    warningH1: "Has recibido una nota privada",
+    warningP: "Cifrada en el dispositivo del remitente. La clave va en tu enlace; este servidor no puede leerla.",
+    destroyNotice: "Se autodestruye. Puede abrirse solo una vez; rev\u00e9lala cuando est\u00e9s listo.",
+    receiptPre: "El remitente ser\u00e1 notificado cuando se abra esta nota.",
+    pwPreP: "El remitente protegi\u00f3 esta nota con una frase de contrase\u00f1a y deber\u00eda hab\u00e9rtela dado por separado.",
+    pwPlaceholder: "Frase de contrase\u00f1a",
+    revealBtn: "Revelar nota",
+    loadingH1: "Obteniendo\u2026",
+    loadingP: "Descargando la nota cifrada.",
+    goneH1: "Esta nota no est\u00e1 disponible",
+    goneP: "Puede que se haya le\u00eddo y destruido, que el remitente la haya quemado, que haya caducado o que el enlace sea incorrecto. Por tu privacidad y la del remitente, esta p\u00e1gina no puede decir cu\u00e1l es el caso.",
+    networkH1: "Problema de conexi\u00f3n",
+    networkP: "No se pudo descargar la nota cifrada. Comprueba tu conexi\u00f3n e int\u00e9ntalo de nuevo.",
+    retryBtn: "Reintentar",
+    passwordH1: "Se necesita la frase de contrase\u00f1a",
+    passwordP: "Esta nota est\u00e1 protegida con una frase de contrase\u00f1a que el remitente deber\u00eda haberte dado por separado. Los intentos ocurren solo en tu dispositivo y no consumen visualizaciones.",
+    pwErr: "Esa frase de contrase\u00f1a no desbloquea esta nota. Compru\u00e9bala e int\u00e9ntalo de nuevo.",
+    unlockBtn: "Desbloquear",
+    unlocking: "Desbloqueando\u2026",
+    receiptPost: "El remitente fue notificado cuando abriste esta nota.",
+    countdown: "Se oculta en {s} s. Ocultar limpia la pantalla; no puede impedir copias hechas mientras era visible.",
+    copyBtn: "Copiar texto",
+    copied: "Copiado",
+    copyFailed: "Error al copiar: selecciona el texto manualmente",
+    hiddenH1: "Nota oculta",
+    hiddenP: "El remitente configur\u00f3 esta nota para borrarse de la pantalla tras una cuenta atr\u00e1s. Ocultarla evita que quede visible en pantalla; no protege contra copias hechas mientras era visible. Recarga el enlace para intentarlo de nuevo, pero si el l\u00edmite de visualizaciones se agot\u00f3, la nota ya no existe.",
+    howSummary: "C\u00f3mo funciona esto, honestamente",
+    howBody: "Las notas se cifran con AES-256-GCM antes de subirse. La clave viaja solo en el fragmento de la URL (despu\u00e9s del #), que los navegadores no transmiten. Una frase de contrase\u00f1a opcional se refuerza con PBKDF2 en tu dispositivo y se mezcla con la clave. El servidor almacena texto cifrado que no puede descifrar y lo elimina cuando se agotan las visualizaciones o expira el tiempo. L\u00edmites que conviene saber: quien tenga el enlace completo (y la frase, si existe) puede leer la nota, y un destinatario siempre puede copiar o fotografiar una nota mientras es visible. La autodestrucci\u00f3n limita el acceso futuro; no controla el momento de la lectura. Puedes auditar esta p\u00e1gina completa con Ver c\u00f3digo fuente.",
+    reportLink: "Denunciar abuso",
+    termsLink: "T\u00e9rminos",
+    reportPlaceholder: "Opcional: \u00bfqu\u00e9 tiene de malo esta nota?",
+    reportSend: "Enviar denuncia",
+    reportDone: "Denuncia recibida. Gracias.",
+    getApp: "Consigue BurnPony",
+  },
+  "fr": {
+    tagline: "note priv\u00e9e",
+    incompleteH1: "Ce lien est incomplet",
+    incompleteP: "La partie du lien apr\u00e8s le # est la cl\u00e9 de d\u00e9chiffrement, et elle est manquante ou endommag\u00e9e. Demandez \u00e0 l'exp\u00e9diteur de partager le lien complet. Sans elle, personne ne peut lire la note, pas m\u00eame ce serveur.",
+    warningH1: "Vous avez re\u00e7u une note priv\u00e9e",
+    warningP: "Chiffr\u00e9e sur l'appareil de l'exp\u00e9diteur. La cl\u00e9 est dans votre lien ; ce serveur ne peut rien lire.",
+    destroyNotice: "S'autod\u00e9truit. Peut ne s'ouvrir qu'une fois ; r\u00e9v\u00e9lez-la quand vous \u00eates pr\u00eat.",
+    receiptPre: "L'exp\u00e9diteur sera averti \u00e0 l'ouverture de cette note.",
+    pwPreP: "L'exp\u00e9diteur a prot\u00e9g\u00e9 cette note par une phrase secr\u00e8te qu'il devrait vous avoir communiqu\u00e9e s\u00e9par\u00e9ment.",
+    pwPlaceholder: "Phrase secr\u00e8te",
+    revealBtn: "R\u00e9v\u00e9ler la note",
+    loadingH1: "R\u00e9cup\u00e9ration\u2026",
+    loadingP: "T\u00e9l\u00e9chargement de la note chiffr\u00e9e.",
+    goneH1: "Cette note n'est pas disponible",
+    goneP: "Elle a peut-\u00eatre \u00e9t\u00e9 lue et d\u00e9truite, br\u00fbl\u00e9e par l'exp\u00e9diteur, expir\u00e9e, ou le lien est erron\u00e9. Pour votre vie priv\u00e9e et celle de l'exp\u00e9diteur, cette page ne peut pas dire lequel.",
+    networkH1: "Probl\u00e8me de connexion",
+    networkP: "La note chiffr\u00e9e n'a pas pu \u00eatre t\u00e9l\u00e9charg\u00e9e. V\u00e9rifiez votre connexion et r\u00e9essayez.",
+    retryBtn: "R\u00e9essayer",
+    passwordH1: "Phrase secr\u00e8te requise",
+    passwordP: "Cette note est prot\u00e9g\u00e9e par une phrase secr\u00e8te que l'exp\u00e9diteur devrait vous avoir donn\u00e9e s\u00e9par\u00e9ment. Les essais se font uniquement sur votre appareil et ne consomment pas de vues.",
+    pwErr: "Cette phrase secr\u00e8te ne d\u00e9verrouille pas la note. V\u00e9rifiez-la et r\u00e9essayez.",
+    unlockBtn: "D\u00e9verrouiller",
+    unlocking: "D\u00e9verrouillage\u2026",
+    receiptPost: "L'exp\u00e9diteur a \u00e9t\u00e9 averti quand vous avez ouvert cette note.",
+    countdown: "Masquage dans {s} s. Le masquage efface l'\u00e9cran ; il ne peut pas emp\u00eacher les copies faites pendant l'affichage.",
+    copyBtn: "Copier le texte",
+    copied: "Copi\u00e9",
+    copyFailed: "\u00c9chec de la copie - s\u00e9lectionnez le texte manuellement",
+    hiddenH1: "Note masqu\u00e9e",
+    hiddenP: "L'exp\u00e9diteur a r\u00e9gl\u00e9 cette note pour qu'elle s'efface de l'\u00e9cran apr\u00e8s un compte \u00e0 rebours. Le masquage \u00e9vite que la note reste affich\u00e9e ; il ne prot\u00e8ge pas contre les copies faites pendant qu'elle \u00e9tait visible. Rechargez le lien pour r\u00e9essayer, mais si la limite de vues est atteinte, la note a disparu.",
+    howSummary: "Comment \u00e7a marche, honn\u00eatement",
+    howBody: "Les notes sont chiffr\u00e9es en AES-256-GCM avant l'envoi. La cl\u00e9 ne voyage que dans le fragment d'URL (apr\u00e8s le #), que les navigateurs ne transmettent pas. Une phrase secr\u00e8te optionnelle est renforc\u00e9e par PBKDF2 sur votre appareil et m\u00e9lang\u00e9e \u00e0 la cl\u00e9. Le serveur stocke un texte chiffr\u00e9 qu'il ne peut pas d\u00e9chiffrer et le supprime quand les vues sont \u00e9puis\u00e9es ou le d\u00e9lai expir\u00e9. Limites \u00e0 conna\u00eetre : quiconque poss\u00e8de le lien complet (et la phrase secr\u00e8te, le cas \u00e9ch\u00e9ant) peut lire la note, et un destinataire peut toujours copier ou photographier une note visible. L'autodestruction limite l'acc\u00e8s futur ; elle ne contr\u00f4le pas le moment de la lecture. Vous pouvez auditer toute cette page via l'affichage du code source.",
+    reportLink: "Signaler un abus",
+    termsLink: "Conditions",
+    reportPlaceholder: "Facultatif : quel est le probl\u00e8me avec cette note ?",
+    reportSend: "Envoyer le signalement",
+    reportDone: "Signalement re\u00e7u. Merci.",
+    getApp: "Obtenir BurnPony",
+  },
+  "it": {
+    tagline: "nota privata",
+    incompleteH1: "Questo link \u00e8 incompleto",
+    incompleteP: "La parte del link dopo il # \u00e8 la chiave di decifrazione, ed \u00e8 mancante o danneggiata. Chiedi al mittente di condividere il link completo. Senza di essa nessuno pu\u00f2 leggere la nota, nemmeno questo server.",
+    warningH1: "Hai ricevuto una nota privata",
+    warningP: "Cifrata sul dispositivo del mittente. La chiave \u00e8 nel tuo link; questo server non pu\u00f2 leggerla.",
+    destroyNotice: "Si autodistrugge. Potrebbe aprirsi una sola volta; rivelala quando sei pronto.",
+    receiptPre: "Il mittente sar\u00e0 avvisato all'apertura di questa nota.",
+    pwPreP: "Il mittente ha protetto questa nota con una passphrase e dovrebbe avertela comunicata separatamente.",
+    pwPlaceholder: "Passphrase",
+    revealBtn: "Rivela la nota",
+    loadingH1: "Recupero\u2026",
+    loadingP: "Scaricamento della nota cifrata.",
+    goneH1: "Questa nota non \u00e8 disponibile",
+    goneP: "Potrebbe essere stata letta e distrutta, bruciata dal mittente, scaduta, oppure il link \u00e8 sbagliato. Per la tua privacy e quella del mittente, questa pagina non pu\u00f2 dire quale sia il caso.",
+    networkH1: "Problema di connessione",
+    networkP: "Impossibile scaricare la nota cifrata. Controlla la connessione e riprova.",
+    retryBtn: "Riprova",
+    passwordH1: "Serve la passphrase",
+    passwordP: "Questa nota \u00e8 protetta da una passphrase che il mittente dovrebbe averti dato separatamente. I tentativi avvengono solo sul tuo dispositivo e non consumano visualizzazioni.",
+    pwErr: "Questa passphrase non sblocca la nota. Controllala e riprova.",
+    unlockBtn: "Sblocca",
+    unlocking: "Sblocco\u2026",
+    receiptPost: "Il mittente \u00e8 stato avvisato quando hai aperto questa nota.",
+    countdown: "Si nasconde tra {s} s. Nascondere pulisce lo schermo; non pu\u00f2 impedire copie fatte mentre era visibile.",
+    copyBtn: "Copia testo",
+    copied: "Copiato",
+    copyFailed: "Copia non riuscita: seleziona il testo manualmente",
+    hiddenH1: "Nota nascosta",
+    hiddenP: "Il mittente ha impostato questa nota per cancellarsi dallo schermo dopo un conto alla rovescia. Nasconderla evita che resti visibile; non protegge dalle copie fatte mentre era visibile. Ricarica il link per riprovare, ma se il limite di visualizzazioni \u00e8 esaurito, la nota non c'\u00e8 pi\u00f9.",
+    howSummary: "Come funziona, onestamente",
+    howBody: "Le note vengono cifrate con AES-256-GCM prima del caricamento. La chiave viaggia solo nel frammento dell'URL (dopo il #), che i browser non trasmettono. Una passphrase opzionale viene rafforzata con PBKDF2 sul tuo dispositivo e mescolata alla chiave. Il server conserva testo cifrato che non pu\u00f2 decifrare e lo elimina quando le visualizzazioni finiscono o il tempo scade. Limiti da conoscere: chi possiede il link completo (e la passphrase, se impostata) pu\u00f2 leggere la nota, e un destinatario pu\u00f2 sempre copiare o fotografare una nota mentre \u00e8 visibile. L'autodistruzione limita l'accesso futuro; non controlla il momento della lettura. Puoi verificare l'intera pagina con Visualizza sorgente.",
+    reportLink: "Segnala un abuso",
+    termsLink: "Termini",
+    reportPlaceholder: "Facoltativo: cosa c'\u00e8 che non va in questa nota?",
+    reportSend: "Invia segnalazione",
+    reportDone: "Segnalazione ricevuta. Grazie.",
+    getApp: "Ottieni BurnPony",
+  },
+  "ja": {
+    tagline: "\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30ce\u30fc\u30c8",
+    incompleteH1: "\u30ea\u30f3\u30af\u304c\u4e0d\u5b8c\u5168\u3067\u3059",
+    incompleteP: "\u30ea\u30f3\u30af\u306e # \u4ee5\u964d\u306e\u90e8\u5206\u304c\u5fa9\u53f7\u9375\u3067\u3059\u304c\u3001\u6b20\u843d\u3057\u3066\u3044\u308b\u304b\u58ca\u308c\u3066\u3044\u307e\u3059\u3002\u9001\u4fe1\u8005\u306b\u5b8c\u5168\u306a\u30ea\u30f3\u30af\u306e\u5171\u6709\u3092\u4f9d\u983c\u3057\u3066\u304f\u3060\u3055\u3044\u3002\u9375\u304c\u306a\u3051\u308c\u3070\u3001\u3053\u306e\u30b5\u30fc\u30d0\u30fc\u3092\u542b\u3081\u8ab0\u3082\u30ce\u30fc\u30c8\u3092\u8aad\u3080\u3053\u3068\u306f\u3067\u304d\u307e\u305b\u3093\u3002",
+    warningH1: "\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30ce\u30fc\u30c8\u304c\u5c4a\u304d\u307e\u3057\u305f",
+    warningP: "\u9001\u4fe1\u8005\u306e\u7aef\u672b\u3067\u6697\u53f7\u5316\u6e08\u307f\u3002\u9375\u306f\u30ea\u30f3\u30af\u306e\u4e2d\u306b\u3042\u308a\u3001\u3053\u306e\u30b5\u30fc\u30d0\u30fc\u306f\u5185\u5bb9\u3092\u8aad\u3081\u307e\u305b\u3093\u3002",
+    destroyNotice: "\u81ea\u52d5\u6d88\u6ec5\u3057\u307e\u3059\u3002\u4e00\u5ea6\u3057\u304b\u958b\u3051\u306a\u3044\u5834\u5408\u304c\u3042\u308b\u305f\u3081\u3001\u6e96\u5099\u304c\u3067\u304d\u3066\u304b\u3089\u8868\u793a\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
+    receiptPre: "\u3053\u306e\u30ce\u30fc\u30c8\u3092\u958b\u304f\u3068\u9001\u4fe1\u8005\u306b\u901a\u77e5\u3055\u308c\u307e\u3059\u3002",
+    pwPreP: "\u9001\u4fe1\u8005\u306f\u3053\u306e\u30ce\u30fc\u30c8\u3092\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u3067\u4fdd\u8b77\u3057\u3066\u3044\u307e\u3059\u3002\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u306f\u5225\u306e\u7d4c\u8def\u3067\u4f1d\u3048\u3089\u308c\u3066\u3044\u308b\u306f\u305a\u3067\u3059\u3002",
+    pwPlaceholder: "\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba",
+    revealBtn: "\u30ce\u30fc\u30c8\u3092\u8868\u793a",
+    loadingH1: "\u53d6\u5f97\u4e2d\u2026",
+    loadingP: "\u6697\u53f7\u5316\u3055\u308c\u305f\u30ce\u30fc\u30c8\u3092\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\u3057\u3066\u3044\u307e\u3059\u3002",
+    goneH1: "\u3053\u306e\u30ce\u30fc\u30c8\u306f\u5229\u7528\u3067\u304d\u307e\u305b\u3093",
+    goneP: "\u65e2\u306b\u8aad\u307e\u308c\u3066\u6d88\u6ec5\u3057\u305f\u304b\u3001\u9001\u4fe1\u8005\u304c\u524a\u9664\u3057\u305f\u304b\u3001\u671f\u9650\u5207\u308c\u304b\u3001\u30ea\u30f3\u30af\u304c\u9593\u9055\u3063\u3066\u3044\u308b\u53ef\u80fd\u6027\u304c\u3042\u308a\u307e\u3059\u3002\u3042\u306a\u305f\u3068\u9001\u4fe1\u8005\u306e\u30d7\u30e9\u30a4\u30d0\u30b7\u30fc\u306e\u305f\u3081\u3001\u3053\u306e\u30da\u30fc\u30b8\u306f\u3069\u308c\u304b\u3092\u7279\u5b9a\u3067\u304d\u307e\u305b\u3093\u3002",
+    networkH1: "\u63a5\u7d9a\u306e\u554f\u984c",
+    networkP: "\u6697\u53f7\u5316\u3055\u308c\u305f\u30ce\u30fc\u30c8\u3092\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f\u3002\u63a5\u7d9a\u3092\u78ba\u8a8d\u3057\u3066\u518d\u8a66\u884c\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
+    retryBtn: "\u518d\u8a66\u884c",
+    passwordH1: "\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u304c\u5fc5\u8981\u3067\u3059",
+    passwordP: "\u3053\u306e\u30ce\u30fc\u30c8\u306f\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u3067\u4fdd\u8b77\u3055\u308c\u3066\u3044\u307e\u3059\u3002\u5165\u529b\u306e\u8a66\u884c\u306f\u3042\u306a\u305f\u306e\u7aef\u672b\u5185\u3060\u3051\u3067\u884c\u308f\u308c\u3001\u95b2\u89a7\u56de\u6570\u3092\u6d88\u8cbb\u3057\u307e\u305b\u3093\u3002",
+    pwErr: "\u305d\u306e\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u3067\u306f\u89e3\u9320\u3067\u304d\u307e\u305b\u3093\u3002\u78ba\u8a8d\u3057\u3066\u518d\u8a66\u884c\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
+    unlockBtn: "\u89e3\u9320",
+    unlocking: "\u89e3\u9320\u4e2d\u2026",
+    receiptPost: "\u3053\u306e\u30ce\u30fc\u30c8\u3092\u958b\u3044\u305f\u3053\u3068\u304c\u9001\u4fe1\u8005\u306b\u901a\u77e5\u3055\u308c\u307e\u3057\u305f\u3002",
+    countdown: "\u3042\u3068 {s} \u79d2\u3067\u81ea\u52d5\u7684\u306b\u96a0\u308c\u307e\u3059\u3002\u975e\u8868\u793a\u306f\u753b\u9762\u3092\u6d88\u3059\u3060\u3051\u3067\u3001\u8868\u793a\u4e2d\u306e\u30b3\u30d4\u30fc\u306f\u9632\u3052\u307e\u305b\u3093\u3002",
+    copyBtn: "\u30c6\u30ad\u30b9\u30c8\u3092\u30b3\u30d4\u30fc",
+    copied: "\u30b3\u30d4\u30fc\u3057\u307e\u3057\u305f",
+    copyFailed: "\u30b3\u30d4\u30fc\u306b\u5931\u6557\u3057\u307e\u3057\u305f\u3002\u624b\u52d5\u3067\u9078\u629e\u3057\u3066\u304f\u3060\u3055\u3044",
+    hiddenH1: "\u30ce\u30fc\u30c8\u306f\u975e\u8868\u793a\u306b\u306a\u308a\u307e\u3057\u305f",
+    hiddenP: "\u9001\u4fe1\u8005\u306e\u8a2d\u5b9a\u306b\u3088\u308a\u3001\u30ab\u30a6\u30f3\u30c8\u30c0\u30a6\u30f3\u5f8c\u306b\u753b\u9762\u304b\u3089\u6d88\u3048\u307e\u3057\u305f\u3002\u975e\u8868\u793a\u306f\u30ce\u30fc\u30c8\u304c\u753b\u9762\u306b\u6b8b\u308a\u7d9a\u3051\u306a\u3044\u305f\u3081\u306e\u3082\u306e\u3067\u3001\u8868\u793a\u4e2d\u306b\u4f5c\u3089\u308c\u305f\u30b3\u30d4\u30fc\u3092\u9632\u3050\u3082\u306e\u3067\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u30ea\u30f3\u30af\u3092\u518d\u8aad\u307f\u8fbc\u307f\u3059\u308c\u3070\u518d\u8868\u793a\u3067\u304d\u307e\u3059\u304c\u3001\u95b2\u89a7\u56de\u6570\u3092\u4f7f\u3044\u5207\u3063\u305f\u5834\u5408\u3001\u30ce\u30fc\u30c8\u306f\u5b58\u5728\u3057\u307e\u305b\u3093\u3002",
+    howSummary: "\u4ed5\u7d44\u307f\u306e\u6b63\u76f4\u306a\u8aac\u660e",
+    howBody: "\u30ce\u30fc\u30c8\u306f\u30a2\u30c3\u30d7\u30ed\u30fc\u30c9\u524d\u306b AES-256-GCM \u3067\u6697\u53f7\u5316\u3055\u308c\u307e\u3059\u3002\u9375\u306f URL \u30d5\u30e9\u30b0\u30e1\u30f3\u30c8\uff08# \u306e\u5f8c\uff09\u306b\u306e\u307f\u542b\u307e\u308c\u3001\u30d6\u30e9\u30a6\u30b6\u306f\u3053\u308c\u3092\u9001\u4fe1\u3057\u307e\u305b\u3093\u3002\u4efb\u610f\u306e\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u306f\u7aef\u672b\u4e0a\u3067 PBKDF2 \u306b\u3088\u308a\u5f37\u5316\u3055\u308c\u3001\u9375\u306b\u6df7\u305c\u8fbc\u307e\u308c\u307e\u3059\u3002\u30b5\u30fc\u30d0\u30fc\u306f\u5fa9\u53f7\u3067\u304d\u306a\u3044\u6697\u53f7\u6587\u3092\u4fdd\u5b58\u3057\u3001\u95b2\u89a7\u56de\u6570\u304c\u5c3d\u304d\u308b\u304b\u671f\u9650\u304c\u5207\u308c\u308b\u3068\u524a\u9664\u3057\u307e\u3059\u3002\u77e5\u3063\u3066\u304a\u304f\u3079\u304d\u9650\u754c\uff1a\u5b8c\u5168\u306a\u30ea\u30f3\u30af\uff08\u3068\u8a2d\u5b9a\u3055\u308c\u3066\u3044\u308c\u3070\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\uff09\u3092\u6301\u3064\u4eba\u306f\u8ab0\u3067\u3082\u30ce\u30fc\u30c8\u3092\u8aad\u3081\u3001\u53d7\u4fe1\u8005\u306f\u8868\u793a\u4e2d\u306e\u30ce\u30fc\u30c8\u3092\u3044\u3064\u3067\u3082\u30b3\u30d4\u30fc\u3084\u64ae\u5f71\u3067\u304d\u307e\u3059\u3002\u81ea\u52d5\u6d88\u6ec5\u306f\u5c06\u6765\u306e\u30a2\u30af\u30bb\u30b9\u3092\u5236\u9650\u3059\u308b\u3082\u306e\u3067\u3001\u8aad\u307e\u308c\u308b\u77ac\u9593\u3092\u5236\u5fa1\u3059\u308b\u3082\u306e\u3067\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u3053\u306e\u30da\u30fc\u30b8\u5168\u4f53\u306f\u30bd\u30fc\u30b9\u8868\u793a\u3067\u691c\u8a3c\u3067\u304d\u307e\u3059\u3002",
+    reportLink: "\u4e0d\u6b63\u5229\u7528\u3092\u5831\u544a",
+    termsLink: "\u5229\u7528\u898f\u7d04",
+    reportPlaceholder: "\u4efb\u610f\uff1a\u3053\u306e\u30ce\u30fc\u30c8\u306e\u554f\u984c\u70b9\u306f\uff1f",
+    reportSend: "\u5831\u544a\u3092\u9001\u4fe1",
+    reportDone: "\u5831\u544a\u3092\u53d7\u3051\u4ed8\u3051\u307e\u3057\u305f\u3002\u3042\u308a\u304c\u3068\u3046\u3054\u3056\u3044\u307e\u3059\u3002",
+    getApp: "BurnPony \u3092\u5165\u624b",
+  },
+  "pt-BR": {
+    tagline: "nota privada",
+    incompleteH1: "Este link est\u00e1 incompleto",
+    incompleteP: "A parte do link depois do # \u00e9 a chave de descriptografia, e ela est\u00e1 faltando ou danificada. Pe\u00e7a ao remetente para compartilhar o link completo. Sem ela, ningu\u00e9m pode ler a nota, nem mesmo este servidor.",
+    warningH1: "Voc\u00ea recebeu uma nota privada",
+    warningP: "Criptografada no dispositivo do remetente. A chave vai no seu link; este servidor n\u00e3o consegue ler nada.",
+    destroyNotice: "Se autodestr\u00f3i. Pode abrir s\u00f3 uma vez; revele quando estiver pronto.",
+    receiptPre: "O remetente ser\u00e1 notificado quando esta nota for aberta.",
+    pwPreP: "O remetente protegeu esta nota com uma senha e deve t\u00ea-la passado a voc\u00ea separadamente.",
+    pwPlaceholder: "Senha",
+    revealBtn: "Revelar nota",
+    loadingH1: "Buscando\u2026",
+    loadingP: "Baixando a nota criptografada.",
+    goneH1: "Esta nota n\u00e3o est\u00e1 dispon\u00edvel",
+    goneP: "Ela pode ter sido lida e destru\u00edda, queimada pelo remetente, expirado, ou o link pode estar errado. Pela sua privacidade e a do remetente, esta p\u00e1gina n\u00e3o pode dizer qual \u00e9 o caso.",
+    networkH1: "Problema de conex\u00e3o",
+    networkP: "N\u00e3o foi poss\u00edvel baixar a nota criptografada. Verifique sua conex\u00e3o e tente novamente.",
+    retryBtn: "Tentar novamente",
+    passwordH1: "Senha necess\u00e1ria",
+    passwordP: "Esta nota est\u00e1 protegida com uma senha que o remetente deve ter passado a voc\u00ea separadamente. As tentativas acontecem apenas no seu dispositivo e n\u00e3o consomem visualiza\u00e7\u00f5es.",
+    pwErr: "Essa senha n\u00e3o desbloqueia esta nota. Verifique e tente novamente.",
+    unlockBtn: "Desbloquear",
+    unlocking: "Desbloqueando\u2026",
+    receiptPost: "O remetente foi notificado quando voc\u00ea abriu esta nota.",
+    countdown: "Oculta em {s} s. Ocultar limpa a tela; n\u00e3o pode impedir c\u00f3pias feitas enquanto estava vis\u00edvel.",
+    copyBtn: "Copiar texto",
+    copied: "Copiado",
+    copyFailed: "Falha ao copiar - selecione o texto manualmente",
+    hiddenH1: "Nota oculta",
+    hiddenP: "O remetente configurou esta nota para sumir da tela ap\u00f3s uma contagem regressiva. Ocultar evita que a nota fique vis\u00edvel na tela; n\u00e3o protege contra c\u00f3pias feitas enquanto estava vis\u00edvel. Recarregue o link para tentar de novo, mas se o limite de visualiza\u00e7\u00f5es acabou, a nota se foi.",
+    howSummary: "Como isso funciona, honestamente",
+    howBody: "As notas s\u00e3o criptografadas com AES-256-GCM antes do envio. A chave viaja apenas no fragmento da URL (depois do #), que os navegadores n\u00e3o transmitem. Uma senha opcional \u00e9 refor\u00e7ada com PBKDF2 no seu dispositivo e misturada \u00e0 chave. O servidor armazena texto cifrado que n\u00e3o consegue descriptografar e o exclui quando as visualiza\u00e7\u00f5es acabam ou o prazo expira. Limites que vale saber: quem tiver o link completo (e a senha, se houver) pode ler a nota, e um destinat\u00e1rio sempre pode copiar ou fotografar uma nota enquanto ela est\u00e1 vis\u00edvel. A autodestrui\u00e7\u00e3o limita o acesso futuro; ela n\u00e3o controla o momento da leitura. Voc\u00ea pode auditar esta p\u00e1gina inteira com Exibir c\u00f3digo-fonte.",
+    reportLink: "Denunciar abuso",
+    termsLink: "Termos",
+    reportPlaceholder: "Opcional: o que h\u00e1 de errado com esta nota?",
+    reportSend: "Enviar den\u00fancia",
+    reportDone: "Den\u00fancia recebida. Obrigado.",
+    getApp: "Baixe o BurnPony",
+  },
+  "ru": {
+    tagline: "\u043f\u0440\u0438\u0432\u0430\u0442\u043d\u0430\u044f \u0437\u0430\u043f\u0438\u0441\u043a\u0430",
+    incompleteH1: "\u042d\u0442\u0430 \u0441\u0441\u044b\u043b\u043a\u0430 \u043d\u0435\u043f\u043e\u043b\u043d\u0430\u044f",
+    incompleteP: "\u0427\u0430\u0441\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0438 \u043f\u043e\u0441\u043b\u0435 # \u2014 \u044d\u0442\u043e \u043a\u043b\u044e\u0447 \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043e\u0432\u043a\u0438, \u0438 \u043e\u043d \u043e\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u043b\u0438 \u043f\u043e\u0432\u0440\u0435\u0436\u0434\u0451\u043d. \u041f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044f \u043f\u043e\u0434\u0435\u043b\u0438\u0442\u044c\u0441\u044f \u043f\u043e\u043b\u043d\u043e\u0439 \u0441\u0441\u044b\u043b\u043a\u043e\u0439. \u0411\u0435\u0437 \u043d\u0435\u0433\u043e \u0437\u0430\u043f\u0438\u0441\u043a\u0443 \u043d\u0435 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0435\u0442 \u043d\u0438\u043a\u0442\u043e, \u0432\u043a\u043b\u044e\u0447\u0430\u044f \u044d\u0442\u043e\u0442 \u0441\u0435\u0440\u0432\u0435\u0440.",
+    warningH1: "\u0412\u0430\u043c \u043f\u0440\u0438\u0448\u043b\u0430 \u043f\u0440\u0438\u0432\u0430\u0442\u043d\u0430\u044f \u0437\u0430\u043f\u0438\u0441\u043a\u0430",
+    warningP: "\u0417\u0430\u0448\u0438\u0444\u0440\u043e\u0432\u0430\u043d\u0430 \u043d\u0430 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044f. \u041a\u043b\u044e\u0447 \u0432 \u0432\u0430\u0448\u0435\u0439 \u0441\u0441\u044b\u043b\u043a\u0435; \u044d\u0442\u043e\u0442 \u0441\u0435\u0440\u0432\u0435\u0440 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0435\u0451 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c.",
+    destroyNotice: "\u0421\u0430\u043c\u043e\u0443\u043d\u0438\u0447\u0442\u043e\u0436\u0430\u0435\u0442\u0441\u044f. \u041c\u043e\u0436\u0435\u0442 \u043e\u0442\u043a\u0440\u044b\u0442\u044c\u0441\u044f \u043b\u0438\u0448\u044c \u043e\u0434\u0438\u043d \u0440\u0430\u0437; \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0439\u0442\u0435, \u043a\u043e\u0433\u0434\u0430 \u0431\u0443\u0434\u0435\u0442\u0435 \u0433\u043e\u0442\u043e\u0432\u044b.",
+    receiptPre: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u043f\u043e\u043b\u0443\u0447\u0438\u0442 \u0443\u0432\u0435\u0434\u043e\u043c\u043b\u0435\u043d\u0438\u0435, \u043a\u043e\u0433\u0434\u0430 \u044d\u0442\u0430 \u0437\u0430\u043f\u0438\u0441\u043a\u0430 \u0431\u0443\u0434\u0435\u0442 \u043e\u0442\u043a\u0440\u044b\u0442\u0430.",
+    pwPreP: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u0437\u0430\u0449\u0438\u0442\u0438\u043b \u0437\u0430\u043f\u0438\u0441\u043a\u0443 \u043a\u043e\u0434\u043e\u0432\u043e\u0439 \u0444\u0440\u0430\u0437\u043e\u0439 \u0438 \u0434\u043e\u043b\u0436\u0435\u043d \u0431\u044b\u043b \u043f\u0435\u0440\u0435\u0434\u0430\u0442\u044c \u0435\u0451 \u0432\u0430\u043c \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e.",
+    pwPlaceholder: "\u041a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430",
+    revealBtn: "\u041f\u043e\u043a\u0430\u0437\u0430\u0442\u044c \u0437\u0430\u043f\u0438\u0441\u043a\u0443",
+    loadingH1: "\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430\u2026",
+    loadingP: "\u0421\u043a\u0430\u0447\u0438\u0432\u0430\u043d\u0438\u0435 \u0437\u0430\u0448\u0438\u0444\u0440\u043e\u0432\u0430\u043d\u043d\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u043a\u0438.",
+    goneH1: "\u042d\u0442\u0430 \u0437\u0430\u043f\u0438\u0441\u043a\u0430 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0430",
+    goneP: "\u0412\u043e\u0437\u043c\u043e\u0436\u043d\u043e, \u043e\u043d\u0430 \u0431\u044b\u043b\u0430 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u0430 \u0438 \u0443\u043d\u0438\u0447\u0442\u043e\u0436\u0435\u043d\u0430, \u0441\u043e\u0436\u0436\u0435\u043d\u0430 \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u0435\u043c, \u0438\u0441\u0442\u0435\u043a \u0441\u0440\u043e\u043a \u0435\u0451 \u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f, \u0438\u043b\u0438 \u0441\u0441\u044b\u043b\u043a\u0430 \u043d\u0435\u0432\u0435\u0440\u043d\u0430. \u0420\u0430\u0434\u0438 \u0432\u0430\u0448\u0435\u0439 \u043f\u0440\u0438\u0432\u0430\u0442\u043d\u043e\u0441\u0442\u0438 \u0438 \u043f\u0440\u0438\u0432\u0430\u0442\u043d\u043e\u0441\u0442\u0438 \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044f \u044d\u0442\u0430 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0430 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0441\u043a\u0430\u0437\u0430\u0442\u044c, \u0447\u0442\u043e \u0438\u043c\u0435\u043d\u043d\u043e \u043f\u0440\u043e\u0438\u0437\u043e\u0448\u043b\u043e.",
+    networkH1: "\u041f\u0440\u043e\u0431\u043b\u0435\u043c\u0430 \u0441 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0435\u043c",
+    networkP: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u0430\u0447\u0430\u0442\u044c \u0437\u0430\u0448\u0438\u0444\u0440\u043e\u0432\u0430\u043d\u043d\u0443\u044e \u0437\u0430\u043f\u0438\u0441\u043a\u0443. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0441\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u0435 \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0441\u043d\u043e\u0432\u0430.",
+    retryBtn: "\u041f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u044c",
+    passwordH1: "\u041d\u0443\u0436\u043d\u0430 \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430",
+    passwordP: "\u0417\u0430\u043f\u0438\u0441\u043a\u0430 \u0437\u0430\u0449\u0438\u0449\u0435\u043d\u0430 \u043a\u043e\u0434\u043e\u0432\u043e\u0439 \u0444\u0440\u0430\u0437\u043e\u0439, \u043a\u043e\u0442\u043e\u0440\u0443\u044e \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u0434\u043e\u043b\u0436\u0435\u043d \u0431\u044b\u043b \u043f\u0435\u0440\u0435\u0434\u0430\u0442\u044c \u0432\u0430\u043c \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e. \u041f\u043e\u043f\u044b\u0442\u043a\u0438 \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434\u044f\u0442 \u0442\u043e\u043b\u044c\u043a\u043e \u043d\u0430 \u0432\u0430\u0448\u0435\u043c \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0435 \u0438 \u043d\u0435 \u0440\u0430\u0441\u0445\u043e\u0434\u0443\u044e\u0442 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u044b.",
+    pwErr: "\u042d\u0442\u0430 \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430 \u043d\u0435 \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u0437\u0430\u043f\u0438\u0441\u043a\u0443. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0435\u0451 \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0441\u043d\u043e\u0432\u0430.",
+    unlockBtn: "\u0420\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u0442\u044c",
+    unlocking: "\u0420\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0430\u2026",
+    receiptPost: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u0431\u044b\u043b \u0443\u0432\u0435\u0434\u043e\u043c\u043b\u0451\u043d, \u043a\u043e\u0433\u0434\u0430 \u0432\u044b \u043e\u0442\u043a\u0440\u044b\u043b\u0438 \u044d\u0442\u0443 \u0437\u0430\u043f\u0438\u0441\u043a\u0443.",
+    countdown: "\u0421\u043a\u0440\u043e\u0435\u0442\u0441\u044f \u0447\u0435\u0440\u0435\u0437 {s} \u0441. \u0421\u043a\u0440\u044b\u0442\u0438\u0435 \u043e\u0447\u0438\u0449\u0430\u0435\u0442 \u044d\u043a\u0440\u0430\u043d; \u043e\u043d\u043e \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u043f\u0440\u0435\u0434\u043e\u0442\u0432\u0440\u0430\u0442\u0438\u0442\u044c \u043a\u043e\u043f\u0438\u0438, \u0441\u0434\u0435\u043b\u0430\u043d\u043d\u044b\u0435 \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430.",
+    copyBtn: "\u0421\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0442\u0435\u043a\u0441\u0442",
+    copied: "\u0421\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u043d\u043e",
+    copyFailed: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u2014 \u0432\u044b\u0434\u0435\u043b\u0438\u0442\u0435 \u0442\u0435\u043a\u0441\u0442 \u0432\u0440\u0443\u0447\u043d\u0443\u044e",
+    hiddenH1: "\u0417\u0430\u043f\u0438\u0441\u043a\u0430 \u0441\u043a\u0440\u044b\u0442\u0430",
+    hiddenP: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0438\u043b \u0437\u0430\u043f\u0438\u0441\u043a\u0443 \u0442\u0430\u043a, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0430 \u0438\u0441\u0447\u0435\u0437\u043b\u0430 \u0441 \u044d\u043a\u0440\u0430\u043d\u0430 \u043f\u043e\u0441\u043b\u0435 \u043e\u0431\u0440\u0430\u0442\u043d\u043e\u0433\u043e \u043e\u0442\u0441\u0447\u0451\u0442\u0430. \u0421\u043a\u0440\u044b\u0442\u0438\u0435 \u043d\u0435 \u0434\u0430\u0451\u0442 \u0437\u0430\u043f\u0438\u0441\u043a\u0435 \u043e\u0441\u0442\u0430\u0432\u0430\u0442\u044c\u0441\u044f \u043d\u0430 \u0432\u0438\u0434\u0443; \u043e\u043d\u043e \u043d\u0435 \u0437\u0430\u0449\u0438\u0449\u0430\u0435\u0442 \u043e\u0442 \u043a\u043e\u043f\u0438\u0439, \u0441\u0434\u0435\u043b\u0430\u043d\u043d\u044b\u0445 \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430. \u041f\u0435\u0440\u0435\u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0443, \u0447\u0442\u043e\u0431\u044b \u043f\u043e\u043f\u0440\u043e\u0431\u043e\u0432\u0430\u0442\u044c \u0441\u043d\u043e\u0432\u0430, \u043d\u043e \u0435\u0441\u043b\u0438 \u043b\u0438\u043c\u0438\u0442 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u043e\u0432 \u0438\u0441\u0447\u0435\u0440\u043f\u0430\u043d, \u0437\u0430\u043f\u0438\u0441\u043a\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0442.",
+    howSummary: "\u041a\u0430\u043a \u044d\u0442\u043e \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442, \u0447\u0435\u0441\u0442\u043d\u043e",
+    howBody: "\u0417\u0430\u043f\u0438\u0441\u043a\u0438 \u0448\u0438\u0444\u0440\u0443\u044e\u0442\u0441\u044f AES-256-GCM \u043f\u0435\u0440\u0435\u0434 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u043e\u0439. \u041a\u043b\u044e\u0447 \u043f\u0435\u0440\u0435\u0434\u0430\u0451\u0442\u0441\u044f \u0442\u043e\u043b\u044c\u043a\u043e \u0432\u043e \u0444\u0440\u0430\u0433\u043c\u0435\u043d\u0442\u0435 URL (\u043f\u043e\u0441\u043b\u0435 #), \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u044b \u043d\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u043b\u044f\u044e\u0442. \u041d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u0430\u044f \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430 \u0443\u0441\u0438\u043b\u0438\u0432\u0430\u0435\u0442\u0441\u044f PBKDF2 \u043d\u0430 \u0432\u0430\u0448\u0435\u043c \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0435 \u0438 \u043f\u043e\u0434\u043c\u0435\u0448\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u0432 \u043a\u043b\u044e\u0447. \u0421\u0435\u0440\u0432\u0435\u0440 \u0445\u0440\u0430\u043d\u0438\u0442 \u0448\u0438\u0444\u0440\u043e\u0442\u0435\u043a\u0441\u0442, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043e\u0432\u0430\u0442\u044c, \u0438 \u0443\u0434\u0430\u043b\u044f\u0435\u0442 \u0435\u0433\u043e, \u043a\u043e\u0433\u0434\u0430 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u044b \u0437\u0430\u043a\u0430\u043d\u0447\u0438\u0432\u0430\u044e\u0442\u0441\u044f \u0438\u043b\u0438 \u0438\u0441\u0442\u0435\u043a\u0430\u0435\u0442 \u0441\u0440\u043e\u043a. \u0412\u0430\u0436\u043d\u044b\u0435 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f: \u043b\u044e\u0431\u043e\u0439, \u0443 \u043a\u043e\u0433\u043e \u0435\u0441\u0442\u044c \u043f\u043e\u043b\u043d\u0430\u044f \u0441\u0441\u044b\u043b\u043a\u0430 (\u0438 \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430, \u0435\u0441\u043b\u0438 \u0437\u0430\u0434\u0430\u043d\u0430), \u043c\u043e\u0436\u0435\u0442 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c \u0437\u0430\u043f\u0438\u0441\u043a\u0443, \u0430 \u043f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u044c \u0432\u0441\u0435\u0433\u0434\u0430 \u043c\u043e\u0436\u0435\u0442 \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0438\u043b\u0438 \u0441\u0444\u043e\u0442\u043e\u0433\u0440\u0430\u0444\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0432\u0438\u0434\u0438\u043c\u0443\u044e \u0437\u0430\u043f\u0438\u0441\u043a\u0443. \u0421\u0430\u043c\u043e\u0443\u043d\u0438\u0447\u0442\u043e\u0436\u0435\u043d\u0438\u0435 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0438\u0432\u0430\u0435\u0442 \u0431\u0443\u0434\u0443\u0449\u0438\u0439 \u0434\u043e\u0441\u0442\u0443\u043f; \u043c\u043e\u043c\u0435\u043d\u0442 \u0447\u0442\u0435\u043d\u0438\u044f \u043e\u043d\u043e \u043d\u0435 \u043a\u043e\u043d\u0442\u0440\u043e\u043b\u0438\u0440\u0443\u0435\u0442. \u0412\u0441\u044e \u044d\u0442\u0443 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443 \u043c\u043e\u0436\u043d\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u0447\u0435\u0440\u0435\u0437 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440 \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u0433\u043e \u043a\u043e\u0434\u0430.",
+    reportLink: "\u0421\u043e\u043e\u0431\u0449\u0438\u0442\u044c \u043e \u043d\u0430\u0440\u0443\u0448\u0435\u043d\u0438\u0438",
+    termsLink: "\u0423\u0441\u043b\u043e\u0432\u0438\u044f",
+    reportPlaceholder: "\u041d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e: \u0447\u0442\u043e \u043d\u0435 \u0442\u0430\u043a \u0441 \u044d\u0442\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u043a\u043e\u0439?",
+    reportSend: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0436\u0430\u043b\u043e\u0431\u0443",
+    reportDone: "\u0416\u0430\u043b\u043e\u0431\u0430 \u043f\u043e\u043b\u0443\u0447\u0435\u043d\u0430. \u0421\u043f\u0430\u0441\u0438\u0431\u043e.",
+    getApp: "\u0421\u043a\u0430\u0447\u0430\u0442\u044c BurnPony",
+  },
+  "zh-Hans": {
+    tagline: "\u79c1\u5bc6\u7eb8\u6761",
+    incompleteH1: "\u6b64\u94fe\u63a5\u4e0d\u5b8c\u6574",
+    incompleteP: "\u94fe\u63a5\u4e2d # \u4e4b\u540e\u7684\u90e8\u5206\u662f\u89e3\u5bc6\u5bc6\u94a5\uff0c\u5b83\u7f3a\u5931\u6216\u5df2\u635f\u574f\u3002\u8bf7\u8ba9\u53d1\u4ef6\u4eba\u5206\u4eab\u5b8c\u6574\u94fe\u63a5\u3002\u6ca1\u6709\u5b83\uff0c\u4efb\u4f55\u4eba\u90fd\u65e0\u6cd5\u8bfb\u53d6\u8fd9\u5f20\u7eb8\u6761\uff0c\u5305\u62ec\u672c\u670d\u52a1\u5668\u3002",
+    warningH1: "\u4f60\u6536\u5230\u4e86\u4e00\u5f20\u79c1\u5bc6\u7eb8\u6761",
+    warningP: "\u5df2\u5728\u53d1\u4ef6\u4eba\u8bbe\u5907\u4e0a\u52a0\u5bc6\u3002\u5bc6\u94a5\u5728\u4f60\u7684\u94fe\u63a5\u4e2d\uff0c\u6b64\u670d\u52a1\u5668\u65e0\u6cd5\u8bfb\u53d6\u5185\u5bb9\u3002",
+    destroyNotice: "\u4f1a\u81ea\u6bc1\u3002\u53ef\u80fd\u53ea\u80fd\u6253\u5f00\u4e00\u6b21\uff0c\u51c6\u5907\u597d\u518d\u663e\u793a\u3002",
+    receiptPre: "\u6253\u5f00\u8fd9\u5f20\u7eb8\u6761\u65f6\uff0c\u53d1\u4ef6\u4eba\u4f1a\u6536\u5230\u901a\u77e5\u3002",
+    pwPreP: "\u53d1\u4ef6\u4eba\u4e3a\u8fd9\u5f20\u7eb8\u6761\u8bbe\u7f6e\u4e86\u53e3\u4ee4\u77ed\u8bed\uff0c\u5e94\u8be5\u5df2\u901a\u8fc7\u5176\u4ed6\u65b9\u5f0f\u544a\u8bc9\u4f60\u3002",
+    pwPlaceholder: "\u53e3\u4ee4\u77ed\u8bed",
+    revealBtn: "\u663e\u793a\u7eb8\u6761",
+    loadingH1: "\u83b7\u53d6\u4e2d\u2026",
+    loadingP: "\u6b63\u5728\u4e0b\u8f7d\u52a0\u5bc6\u7eb8\u6761\u3002",
+    goneH1: "\u6b64\u7eb8\u6761\u4e0d\u53ef\u7528",
+    goneP: "\u5b83\u53ef\u80fd\u5df2\u88ab\u8bfb\u53d6\u5e76\u9500\u6bc1\u3001\u88ab\u53d1\u4ef6\u4eba\u70e7\u6bc1\u3001\u5df2\u8fc7\u671f\uff0c\u6216\u94fe\u63a5\u6709\u8bef\u3002\u4e3a\u4e86\u4f60\u548c\u53d1\u4ef6\u4eba\u7684\u9690\u79c1\uff0c\u672c\u9875\u9762\u65e0\u6cd5\u544a\u77e5\u5177\u4f53\u539f\u56e0\u3002",
+    networkH1: "\u8fde\u63a5\u95ee\u9898",
+    networkP: "\u65e0\u6cd5\u4e0b\u8f7d\u52a0\u5bc6\u7eb8\u6761\u3002\u8bf7\u68c0\u67e5\u7f51\u7edc\u540e\u91cd\u8bd5\u3002",
+    retryBtn: "\u91cd\u8bd5",
+    passwordH1: "\u9700\u8981\u53e3\u4ee4\u77ed\u8bed",
+    passwordP: "\u8fd9\u5f20\u7eb8\u6761\u53d7\u53e3\u4ee4\u77ed\u8bed\u4fdd\u62a4\uff0c\u53d1\u4ef6\u4eba\u5e94\u8be5\u5df2\u53e6\u884c\u544a\u8bc9\u4f60\u3002\u5c1d\u8bd5\u53ea\u5728\u4f60\u7684\u8bbe\u5907\u4e0a\u8fdb\u884c\uff0c\u4e0d\u4f1a\u6d88\u8017\u67e5\u770b\u6b21\u6570\u3002",
+    pwErr: "\u8be5\u53e3\u4ee4\u77ed\u8bed\u65e0\u6cd5\u89e3\u9501\u8fd9\u5f20\u7eb8\u6761\u3002\u8bf7\u68c0\u67e5\u540e\u91cd\u8bd5\u3002",
+    unlockBtn: "\u89e3\u9501",
+    unlocking: "\u89e3\u9501\u4e2d\u2026",
+    receiptPost: "\u4f60\u6253\u5f00\u8fd9\u5f20\u7eb8\u6761\u65f6\uff0c\u53d1\u4ef6\u4eba\u5df2\u6536\u5230\u901a\u77e5\u3002",
+    countdown: "{s} \u79d2\u540e\u81ea\u52a8\u9690\u85cf\u3002\u9690\u85cf\u53ea\u662f\u6e05\u7a7a\u5c4f\u5e55\uff0c\u65e0\u6cd5\u963b\u6b62\u663e\u793a\u671f\u95f4\u7684\u590d\u5236\u3002",
+    copyBtn: "\u590d\u5236\u6587\u672c",
+    copied: "\u5df2\u590d\u5236",
+    copyFailed: "\u590d\u5236\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u9009\u62e9\u6587\u672c",
+    hiddenH1: "\u7eb8\u6761\u5df2\u9690\u85cf",
+    hiddenP: "\u53d1\u4ef6\u4eba\u8bbe\u7f6e\u4e86\u5012\u8ba1\u65f6\u540e\u4ece\u5c4f\u5e55\u4e0a\u6e05\u9664\u8fd9\u5f20\u7eb8\u6761\u3002\u9690\u85cf\u53ea\u662f\u907f\u514d\u7eb8\u6761\u957f\u65f6\u95f4\u7559\u5728\u5c4f\u5e55\u4e0a\uff0c\u5e76\u4e0d\u80fd\u9632\u6b62\u663e\u793a\u671f\u95f4\u88ab\u590d\u5236\u3002\u91cd\u65b0\u52a0\u8f7d\u94fe\u63a5\u53ef\u4ee5\u518d\u8bd5\u4e00\u6b21\uff0c\u4f46\u5982\u679c\u67e5\u770b\u6b21\u6570\u5df2\u7528\u5b8c\uff0c\u7eb8\u6761\u5c31\u4e0d\u5b58\u5728\u4e86\u3002",
+    howSummary: "\u5766\u8bda\u5730\u8bf4\u8bf4\u8fd9\u662f\u600e\u4e48\u5de5\u4f5c\u7684",
+    howBody: "\u7eb8\u6761\u5728\u4e0a\u4f20\u524d\u7528 AES-256-GCM \u52a0\u5bc6\u3002\u5bc6\u94a5\u53ea\u5b58\u5728\u4e8e URL \u7247\u6bb5\uff08# \u4e4b\u540e\uff09\u4e2d\uff0c\u6d4f\u89c8\u5668\u4e0d\u4f1a\u4f20\u8f93\u5b83\u3002\u53ef\u9009\u7684\u53e3\u4ee4\u77ed\u8bed\u5728\u4f60\u7684\u8bbe\u5907\u4e0a\u7528 PBKDF2 \u5f3a\u5316\u540e\u6df7\u5165\u5bc6\u94a5\u3002\u670d\u52a1\u5668\u5b58\u50a8\u81ea\u5df1\u65e0\u6cd5\u89e3\u5bc6\u7684\u5bc6\u6587\uff0c\u5e76\u5728\u67e5\u770b\u6b21\u6570\u7528\u5b8c\u6216\u5230\u671f\u65f6\u5220\u9664\u5b83\u3002\u503c\u5f97\u4e86\u89e3\u7684\u9650\u5236\uff1a\u62e5\u6709\u5b8c\u6574\u94fe\u63a5\uff08\u4ee5\u53ca\u53e3\u4ee4\u77ed\u8bed\uff0c\u5982\u6709\uff09\u7684\u4efb\u4f55\u4eba\u90fd\u80fd\u8bfb\u53d6\u7eb8\u6761\uff0c\u6536\u4ef6\u4eba\u603b\u53ef\u4ee5\u5728\u7eb8\u6761\u53ef\u89c1\u65f6\u590d\u5236\u6216\u62cd\u7167\u3002\u81ea\u6bc1\u9650\u5236\u7684\u662f\u672a\u6765\u7684\u8bbf\u95ee\uff0c\u800c\u4e0d\u662f\u9605\u8bfb\u7684\u90a3\u4e00\u523b\u3002\u4f60\u53ef\u4ee5\u901a\u8fc7\u67e5\u770b\u6e90\u4ee3\u7801\u5ba1\u8ba1\u6574\u4e2a\u9875\u9762\u3002",
+    reportLink: "\u4e3e\u62a5\u6ee5\u7528",
+    termsLink: "\u670d\u52a1\u6761\u6b3e",
+    reportPlaceholder: "\u53ef\u9009\uff1a\u8fd9\u5f20\u7eb8\u6761\u6709\u4ec0\u4e48\u95ee\u9898\uff1f",
+    reportSend: "\u53d1\u9001\u4e3e\u62a5",
+    reportDone: "\u5df2\u6536\u5230\u4e3e\u62a5\u3002\u8c22\u8c22\u3002",
+    getApp: "\u83b7\u53d6 BurnPony",
+  },
+};
+
+
+const BP_I18N_MAP = {
+  tagline: "tagline",
+  getAppLink: "getApp",
+  incompleteH1: "incompleteH1", incompleteP: "incompleteP",
+  warningH1: "warningH1", warningP: "warningP",
+  destroyNotice: "destroyNotice", receiptPre: "receiptPre", pwPreP: "pwPreP",
+  revealBtn: "revealBtn",
+  loadingH1: "loadingH1", loadingP: "loadingP",
+  goneH1: "goneH1", goneP: "goneP",
+  networkH1: "networkH1", networkP: "networkP", retryBtn: "retryBtn",
+  passwordH1: "passwordH1", passwordP: "passwordP", pwErr: "pwErr", decryptBtn: "unlockBtn",
+  receiptPost: "receiptPost", copyBtn: "copyBtn",
+  hiddenH1: "hiddenH1", hiddenP: "hiddenP",
+  howSummary: "howSummary", howBody: "howBody",
+  reportLink: "reportLink", termsLink: "termsLink", reportSend: "reportSend",
+  reportDone: "reportDone",
+};
+
+function bpLang() {
+  const langs = (typeof navigator !== "undefined" && (navigator.languages || [navigator.language])) || ["en"];
+  for (const raw of langs) {
+    if (!raw) continue;
+    const code = raw.toLowerCase();
+    if (code.startsWith("zh")) return "zh-Hans";
+    if (code.startsWith("pt")) return "pt-BR";
+    const two = code.slice(0, 2);
+    if (BP_STRINGS[two]) return two;
+  }
+  return "en";
+}
+
+let bpT = Object.assign({}, BP_STRINGS.en, BP_STRINGS[bpLang()]);
+
+function bpSetLang(code) {
+  if (!BP_STRINGS[code]) return;
+  bpT = Object.assign({}, BP_STRINGS.en, BP_STRINGS[code]);
+  document.documentElement.lang = code;
+  bpApplyStrings();
+}
+
+function bpApplyStrings() {
+  for (const id in BP_I18N_MAP) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = bpT[BP_I18N_MAP[id]];
+  }
+  document.getElementById("pwInput").placeholder = bpT.pwPlaceholder;
+  document.getElementById("pwInput2").placeholder = bpT.pwPlaceholder;
+  document.getElementById("reportReason").placeholder = bpT.reportPlaceholder;
+}
+
+function bpParseNoteId(pathname) {
+  const m = pathname.match(/^\/n\/([A-Za-z0-9_-]{22})$/);
+  return m ? m[1] : null;
+}
+
+function bpParseFragment(hash) {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!raw) return null;
+  const dot = raw.indexOf(".");
+  const keyPart = dot === -1 ? raw : raw.slice(0, dot);
+  const flags = dot === -1 ? "" : raw.slice(dot + 1);
+  let key;
+  try {
+    key = bpFragmentDecode(keyPart);
+  } catch (e) {
+    return null;
+  }
+  return { key: key, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+}
+
+const bpStates = ["stateIncomplete", "stateWarning", "stateLoading", "stateGone",
+                  "stateNetwork", "statePassword", "stateRevealed", "stateHidden"];
+
+function bpShow(stateId) {
+  for (const id of bpStates) {
+    document.getElementById(id).classList.toggle("hidden", id !== stateId);
+  }
+}
+
+let bpNoteId = null;
+let bpFragment = null;
+let bpEnvelope = null;
+let bpServerReceipt = false;
+
+async function bpFetchAndDecrypt() {
+  bpShow("stateLoading");
+  let resp;
+  try {
+    resp = await fetch("/api/notes/" + bpNoteId, { cache: "no-store" });
+  } catch (e) {
+    bpShow("stateNetwork");
+    return;
+  }
+  if (resp.status === 404) {
+    bpShow("stateGone");
+    return;
+  }
+  if (!resp.ok) {
+    bpShow("stateNetwork");
+    return;
+  }
+  let body;
+  try {
+    body = await resp.json();
+    bpEnvelope = JSON.parse(body.ciphertext);
+  } catch (e) {
+    bpShow("stateNetwork");
+    return;
+  }
+  bpServerReceipt = body.receipt_enabled === true;
+  await bpTryDecrypt(document.getElementById("pwInput").value || null);
+}
+
+async function bpTryDecrypt(password) {
+  if (bpEnvelope && bpEnvelope.pw && (password === null || password === "")) {
+    bpShow("statePassword");
+    return;
+  }
+  let payload;
+  try {
+    payload = await bpDecrypt(bpEnvelope, bpFragment.key, password);
+  } catch (e) {
+    if (bpEnvelope && bpEnvelope.pw) {
+      const attempted = document.getElementById("pwInput").value !== ""
+        || document.getElementById("pwInput2").value !== "";
+      bpShow("statePassword");
+      document.getElementById("pwErr").classList.toggle("hidden", !attempted);
+      return;
+    }
+    bpShow("stateGone");
+    return;
+  }
+  bpReveal(payload);
+}
+
+function bpReveal(payload) {
+  document.getElementById("note").textContent = payload.t;
+  document.getElementById("receiptPost").classList.toggle("hidden", !bpServerReceipt);
+  bpShow("stateRevealed");
+  if (Number.isInteger(payload.ah) && payload.ah > 0) {
+    let remaining = payload.ah;
+    const el = document.getElementById("countdown");
+    el.classList.remove("hidden");
+    const tick = () => {
+      el.textContent = bpT.countdown.replace("{s}", remaining);
+      if (remaining <= 0) {
+        clearInterval(timer);
+        document.getElementById("note").textContent = "";
+        bpEnvelope = null;
+        bpShow("stateHidden");
+      }
+      remaining -= 1;
+    };
+    const timer = setInterval(tick, 1000);
+    tick();
+  }
+}
+
+async function bpCopy() {
+  const text = document.getElementById("note").textContent;
+  if (!text) return;
+  const btn = document.getElementById("copyBtn");
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = bpT.copied;
+    setTimeout(() => { btn.textContent = bpT.copyBtn; }, 1500);
+  } catch (e) {
+    btn.textContent = bpT.copyFailed;
+  }
+}
+
+async function bpSendReport() {
+  const btn = document.getElementById("reportSend");
+  btn.disabled = true;
+  const reason = document.getElementById("reportReason").value.slice(0, 500);
+  try {
+    await fetch("/api/report/" + bpNoteId, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: reason }),
+    });
+  } catch (e) {
+    // Reports are best-effort; the confirmation below shows regardless.
+  }
+  document.getElementById("reportReason").classList.add("hidden");
+  btn.classList.add("hidden");
+  document.getElementById("reportDone").classList.remove("hidden");
+}
+
+function bpInit() {
+  document.documentElement.lang = bpLang();
+  bpApplyStrings();
+  const langSelect = document.getElementById("langSelect");
+  langSelect.value = bpLang();
+  langSelect.addEventListener("change", () => bpSetLang(langSelect.value));
+  bpNoteId = bpParseNoteId(location.pathname);
+  bpFragment = bpParseFragment(location.hash);
+  if (!bpNoteId || !bpFragment) {
+    document.getElementById("reportLink").classList.add("hidden");
+    bpShow("stateIncomplete");
+    return;
+  }
+  document.getElementById("receiptPre").classList.toggle("hidden", !bpFragment.receiptHint);
+  document.getElementById("pwPre").classList.toggle("hidden", !bpFragment.passwordHint);
+  document.getElementById("revealBtn").addEventListener("click", bpFetchAndDecrypt);
+  document.getElementById("retryBtn").addEventListener("click", bpFetchAndDecrypt);
+  document.getElementById("decryptBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("decryptBtn");
+    btn.disabled = true;
+    btn.textContent = bpT.unlocking;
+    await bpTryDecrypt(document.getElementById("pwInput2").value);
+    btn.disabled = false;
+    btn.textContent = bpT.unlockBtn;
+  });
+  document.getElementById("pwInput2").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") bpTryDecrypt(document.getElementById("pwInput2").value);
+  });
+  document.getElementById("copyBtn").addEventListener("click", bpCopy);
+  document.getElementById("reportLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById("reportBox").classList.toggle("hidden");
+  });
+  document.getElementById("reportSend").addEventListener("click", bpSendReport);
+  bpShow("stateWarning");
+}
+
+bpInit();
+</script>
+</body>
+</html>

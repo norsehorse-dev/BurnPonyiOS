@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>BurnPony Note</title>
+<!--
+  This is the entire BurnPony viewer. No frameworks, no analytics, no
+  cookies, no external requests: the only network calls this page ever makes
+  are to this same server (fetching the encrypted note when you tap Reveal,
+  and sending an abuse report if you file one). The decryption key lives in
+  the part of the URL after the #, which your browser never sends to any
+  server. Decryption happens here, in your browser, using the WebCrypto API
+  built into it. The BP_STRINGS block below is translations, nothing more.
+-->
+<style>
+  :root { --bg:#050408; --panel:#14121A; --ink:#FFF0DD; --dim:#AFA294; --accent:#F67529; --accent2:#EB2F33; --danger:#EB2F33; --line:#262331; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--ink); font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  main { flex:1; width:100%; max-width:640px; margin:0 auto; padding:28px 18px; }
+  .brand { font-weight:700; font-size:15px; color:var(--dim); letter-spacing:.02em; margin-bottom:18px; }
+  .brand b { color:var(--accent); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:22px; }
+  h1 { font-size:19px; margin:0 0 10px; }
+  p { margin:0 0 12px; color:var(--dim); font-size:14px; }
+  p:last-child { margin-bottom:0; }
+  button { width:100%; background:linear-gradient(180deg, var(--accent), var(--accent2)); color:#1A0E08; border:0; border-radius:9px; padding:13px 18px; font-size:16px; font-weight:700; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--dim); border:1px solid var(--line); font-weight:600; background-image:none; }
+  button:disabled { opacity:.45; cursor:default; }
+  input, textarea { width:100%; background:#0B0A10; color:var(--ink); border:1px solid var(--line); border-radius:9px; padding:12px; font-size:16px; margin-bottom:12px; }
+  textarea { min-height:70px; resize:vertical; font-family:inherit; }
+  .notice { display:flex; gap:8px; align-items:flex-start; font-size:13px; color:var(--dim); border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:14px; }
+  .notice.receipt { color:var(--accent); border-color:#54321E; }
+  .err { color:var(--danger); font-size:14px; margin:0 0 12px; }
+  pre#note { background:#0B0A10; border:1px solid var(--line); border-radius:9px; padding:14px; white-space:pre-wrap; word-break:break-word; font:15px/1.5 ui-monospace,Menlo,monospace; color:var(--ink); margin:0 0 14px; min-height:52px; }
+  .countdown { font-size:13px; color:var(--accent); margin:0 0 12px; }
+  .row { display:flex; gap:10px; }
+  .row button { flex:1; }
+  footer { width:100%; max-width:640px; margin:0 auto; padding:0 18px 26px; font-size:12px; color:var(--dim); }
+  footer a { color:var(--dim); }
+  footer .links { display:flex; gap:14px; align-items:center; }
+  footer select { margin-left:auto; background:#0B0A10; color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:3px 6px; font-size:12px; }
+  details { margin-bottom:10px; }
+  summary { cursor:pointer; color:var(--dim); }
+  #reportBox { margin-top:12px; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><b>Burn</b>Pony &middot; <span id="tagline">private note</span></div>
+
+  <div class="card hidden" id="stateIncomplete">
+    <h1 id="incompleteH1"></h1>
+    <p id="incompleteP"></p>
+  </div>
+
+  <div class="card hidden" id="stateWarning">
+    <h1 id="warningH1"></h1>
+    <p id="warningP"></p>
+    <div class="notice" id="destroyNotice"></div>
+    <div class="notice receipt hidden" id="receiptPre"></div>
+    <div id="pwPre" class="hidden">
+      <p id="pwPreP"></p>
+      <input type="password" id="pwInput" autocomplete="off">
+    </div>
+    <p class="err hidden" id="warnErr"></p>
+    <button id="revealBtn"></button>
+  </div>
+
+  <div class="card hidden" id="stateLoading">
+    <h1 id="loadingH1"></h1>
+    <p id="loadingP"></p>
+  </div>
+
+  <div class="card hidden" id="stateGone">
+    <h1 id="goneH1"></h1>
+    <p id="goneP"></p>
+  </div>
+
+  <div class="card hidden" id="stateNetwork">
+    <h1 id="networkH1"></h1>
+    <p id="networkP"></p>
+    <button id="retryBtn" class="secondary"></button>
+  </div>
+
+  <div class="card hidden" id="statePassword">
+    <h1 id="passwordH1"></h1>
+    <p id="passwordP"></p>
+    <input type="password" id="pwInput2" autocomplete="off">
+    <p class="err hidden" id="pwErr"></p>
+    <button id="decryptBtn"></button>
+  </div>
+
+  <div class="card hidden" id="stateRevealed">
+    <div class="notice receipt hidden" id="receiptPost"></div>
+    <pre id="note"></pre>
+    <p class="countdown hidden" id="countdown"></p>
+    <div class="row">
+      <button id="copyBtn" class="secondary"></button>
+    </div>
+  </div>
+
+  <div class="card hidden" id="stateHidden">
+    <h1 id="hiddenH1"></h1>
+    <p id="hiddenP"></p>
+  </div>
+</main>
+
+<footer>
+  <details>
+    <summary id="howSummary"></summary>
+    <p id="howBody"></p>
+  </details>
+  <div class="links">
+    <a id="getAppLink" href="https://burnpony.app" target="_blank" rel="noopener"></a>
+    <a id="reportLink" href="#"></a>
+    <a id="termsLink" href="/terms"></a>
+    <select id="langSelect">
+      <option value="en">English</option>
+      <option value="de">Deutsch</option>
+      <option value="es">Español</option>
+      <option value="fr">Français</option>
+      <option value="it">Italiano</option>
+      <option value="ja">日本語</option>
+      <option value="pt-BR">Português (Brasil)</option>
+      <option value="ru">Русский</option>
+      <option value="zh-Hans">简体中文</option>
+    </select>
+  </div>
+  <div id="reportBox" class="hidden">
+    <textarea id="reportReason"></textarea>
+    <button id="reportSend" class="secondary"></button>
+    <p id="reportDone" class="hidden"></p>
+  </div>
+</footer>
+
+<script>
+/*__CRYPTO_CORE__*/
+</script>
+
+<script>
+/*__STRINGS__*/
+
+const BP_I18N_MAP = {
+  tagline: "tagline",
+  getAppLink: "getApp",
+  incompleteH1: "incompleteH1", incompleteP: "incompleteP",
+  warningH1: "warningH1", warningP: "warningP",
+  destroyNotice: "destroyNotice", receiptPre: "receiptPre", pwPreP: "pwPreP",
+  revealBtn: "revealBtn",
+  loadingH1: "loadingH1", loadingP: "loadingP",
+  goneH1: "goneH1", goneP: "goneP",
+  networkH1: "networkH1", networkP: "networkP", retryBtn: "retryBtn",
+  passwordH1: "passwordH1", passwordP: "passwordP", pwErr: "pwErr", decryptBtn: "unlockBtn",
+  receiptPost: "receiptPost", copyBtn: "copyBtn",
+  hiddenH1: "hiddenH1", hiddenP: "hiddenP",
+  howSummary: "howSummary", howBody: "howBody",
+  reportLink: "reportLink", termsLink: "termsLink", reportSend: "reportSend",
+  reportDone: "reportDone",
+};
+
+function bpLang() {
+  const langs = (typeof navigator !== "undefined" && (navigator.languages || [navigator.language])) || ["en"];
+  for (const raw of langs) {
+    if (!raw) continue;
+    const code = raw.toLowerCase();
+    if (code.startsWith("zh")) return "zh-Hans";
+    if (code.startsWith("pt")) return "pt-BR";
+    const two = code.slice(0, 2);
+    if (BP_STRINGS[two]) return two;
+  }
+  return "en";
+}
+
+let bpT = Object.assign({}, BP_STRINGS.en, BP_STRINGS[bpLang()]);
+
+function bpSetLang(code) {
+  if (!BP_STRINGS[code]) return;
+  bpT = Object.assign({}, BP_STRINGS.en, BP_STRINGS[code]);
+  document.documentElement.lang = code;
+  bpApplyStrings();
+}
+
+function bpApplyStrings() {
+  for (const id in BP_I18N_MAP) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = bpT[BP_I18N_MAP[id]];
+  }
+  document.getElementById("pwInput").placeholder = bpT.pwPlaceholder;
+  document.getElementById("pwInput2").placeholder = bpT.pwPlaceholder;
+  document.getElementById("reportReason").placeholder = bpT.reportPlaceholder;
+}
+
+function bpParseNoteId(pathname) {
+  const m = pathname.match(/^\/n\/([A-Za-z0-9_-]{22})$/);
+  return m ? m[1] : null;
+}
+
+function bpParseFragment(hash) {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!raw) return null;
+  const dot = raw.indexOf(".");
+  const keyPart = dot === -1 ? raw : raw.slice(0, dot);
+  const flags = dot === -1 ? "" : raw.slice(dot + 1);
+  let key;
+  try {
+    key = bpFragmentDecode(keyPart);
+  } catch (e) {
+    return null;
+  }
+  return { key: key, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+}
+
+const bpStates = ["stateIncomplete", "stateWarning", "stateLoading", "stateGone",
+                  "stateNetwork", "statePassword", "stateRevealed", "stateHidden"];
+
+function bpShow(stateId) {
+  for (const id of bpStates) {
+    document.getElementById(id).classList.toggle("hidden", id !== stateId);
+  }
+}
+
+let bpNoteId = null;
+let bpFragment = null;
+let bpEnvelope = null;
+let bpServerReceipt = false;
+
+async function bpFetchAndDecrypt() {
+  bpShow("stateLoading");
+  let resp;
+  try {
+    resp = await fetch("/api/notes/" + bpNoteId, { cache: "no-store" });
+  } catch (e) {
+    bpShow("stateNetwork");
+    return;
+  }
+  if (resp.status === 404) {
+    bpShow("stateGone");
+    return;
+  }
+  if (!resp.ok) {
+    bpShow("stateNetwork");
+    return;
+  }
+  let body;
+  try {
+    body = await resp.json();
+    bpEnvelope = JSON.parse(body.ciphertext);
+  } catch (e) {
+    bpShow("stateNetwork");
+    return;
+  }
+  bpServerReceipt = body.receipt_enabled === true;
+  await bpTryDecrypt(document.getElementById("pwInput").value || null);
+}
+
+async function bpTryDecrypt(password) {
+  if (bpEnvelope && bpEnvelope.pw && (password === null || password === "")) {
+    bpShow("statePassword");
+    return;
+  }
+  let payload;
+  try {
+    payload = await bpDecrypt(bpEnvelope, bpFragment.key, password);
+  } catch (e) {
+    if (bpEnvelope && bpEnvelope.pw) {
+      const attempted = document.getElementById("pwInput").value !== ""
+        || document.getElementById("pwInput2").value !== "";
+      bpShow("statePassword");
+      document.getElementById("pwErr").classList.toggle("hidden", !attempted);
+      return;
+    }
+    bpShow("stateGone");
+    return;
+  }
+  bpReveal(payload);
+}
+
+function bpReveal(payload) {
+  document.getElementById("note").textContent = payload.t;
+  document.getElementById("receiptPost").classList.toggle("hidden", !bpServerReceipt);
+  bpShow("stateRevealed");
+  if (Number.isInteger(payload.ah) && payload.ah > 0) {
+    let remaining = payload.ah;
+    const el = document.getElementById("countdown");
+    el.classList.remove("hidden");
+    const tick = () => {
+      el.textContent = bpT.countdown.replace("{s}", remaining);
+      if (remaining <= 0) {
+        clearInterval(timer);
+        document.getElementById("note").textContent = "";
+        bpEnvelope = null;
+        bpShow("stateHidden");
+      }
+      remaining -= 1;
+    };
+    const timer = setInterval(tick, 1000);
+    tick();
+  }
+}
+
+async function bpCopy() {
+  const text = document.getElementById("note").textContent;
+  if (!text) return;
+  const btn = document.getElementById("copyBtn");
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = bpT.copied;
+    setTimeout(() => { btn.textContent = bpT.copyBtn; }, 1500);
+  } catch (e) {
+    btn.textContent = bpT.copyFailed;
+  }
+}
+
+async function bpSendReport() {
+  const btn = document.getElementById("reportSend");
+  btn.disabled = true;
+  const reason = document.getElementById("reportReason").value.slice(0, 500);
+  try {
+    await fetch("/api/report/" + bpNoteId, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: reason }),
+    });
+  } catch (e) {
+    // Reports are best-effort; the confirmation below shows regardless.
+  }
+  document.getElementById("reportReason").classList.add("hidden");
+  btn.classList.add("hidden");
+  document.getElementById("reportDone").classList.remove("hidden");
+}
+
+function bpInit() {
+  document.documentElement.lang = bpLang();
+  bpApplyStrings();
+  const langSelect = document.getElementById("langSelect");
+  langSelect.value = bpLang();
+  langSelect.addEventListener("change", () => bpSetLang(langSelect.value));
+  bpNoteId = bpParseNoteId(location.pathname);
+  bpFragment = bpParseFragment(location.hash);
+  if (!bpNoteId || !bpFragment) {
+    document.getElementById("reportLink").classList.add("hidden");
+    bpShow("stateIncomplete");
+    return;
+  }
+  document.getElementById("receiptPre").classList.toggle("hidden", !bpFragment.receiptHint);
+  document.getElementById("pwPre").classList.toggle("hidden", !bpFragment.passwordHint);
+  document.getElementById("revealBtn").addEventListener("click", bpFetchAndDecrypt);
+  document.getElementById("retryBtn").addEventListener("click", bpFetchAndDecrypt);
+  document.getElementById("decryptBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("decryptBtn");
+    btn.disabled = true;
+    btn.textContent = bpT.unlocking;
+    await bpTryDecrypt(document.getElementById("pwInput2").value);
+    btn.disabled = false;
+    btn.textContent = bpT.unlockBtn;
+  });
+  document.getElementById("pwInput2").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") bpTryDecrypt(document.getElementById("pwInput2").value);
+  });
+  document.getElementById("copyBtn").addEventListener("click", bpCopy);
+  document.getElementById("reportLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById("reportBox").classList.toggle("hidden");
+  });
+  document.getElementById("reportSend").addEventListener("click", bpSendReport);
+  bpShow("stateWarning");
+}
+
+bpInit();
+</script>
+</body>
+</html>

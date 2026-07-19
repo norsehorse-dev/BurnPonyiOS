@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>BurnPony Privacy</title>
+<style>
+  :root { --bg:#050408; --panel:#14121A; --ink:#FFF0DD; --dim:#AFA294; --accent:#F67529; --line:#262331; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  main { max-width:680px; margin:0 auto; padding:32px 20px 64px; }
+  .brand { font-weight:700; font-size:15px; color:var(--dim); margin-bottom:22px; }
+  .brand b { color:var(--accent); }
+  .brand a { color:var(--dim); text-decoration:none; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  h2 { font-size:17px; margin:26px 0 8px; color:var(--accent); }
+  p, li { color:var(--dim); font-size:15px; }
+  a { color:var(--accent); }
+  .updated { font-size:13px; color:var(--dim); margin-bottom:24px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><a href="/"><b>Burn</b>Pony</a></div>
+  <h1>Privacy</h1>
+  <p class="updated">Last updated July 7, 2026</p>
+
+  <h2>What the server stores</h2>
+  <p>For each note: the ciphertext (which the server cannot decrypt), a random note ID, creation and expiry times, the allowed and used view counts, whether read receipts are enabled, and a hash of the sender's management token. When receipts are enabled: timestamps of opens, and, if the sender's app registered for pushes, the device's APNs push token bound to that note. When a note is destroyed, its ciphertext is deleted immediately; the remaining metadata is deleted at expiry.</p>
+
+  <h2>What the server never has</h2>
+  <p>Note contents in readable form, decryption keys, passphrases or anything derived from them, names, accounts, email addresses, or recipient identities. The decryption key travels in the URL fragment, which browsers do not send to servers.</p>
+
+  <h2>Network data</h2>
+  <p>The web server writes no access logs for this site. IP addresses are used only as salted hashes in transient rate-limiting state that is deleted within hours, and are never stored with notes or reports.</p>
+
+  <h2>The iOS app</h2>
+  <p>The app stores your sent notes' IDs and management tokens on your device only, never note text. It contains no analytics, no advertising, and no third-party SDKs. If you enable read receipts, your device's push token is sent to Apple and to this server solely to deliver the "note was opened" notification.</p>
+
+  <h2>Abuse reports</h2>
+  <p>Reports contain the note ID, the optional reason text the reporter typed, and a timestamp. They are deleted within 30 days.</p>
+
+  <h2>Self-hosting</h2>
+  <p>The server and viewer are open source. If you run your own instance, none of your data touches this one.</p>
+
+  <h2>Contact</h2>
+  <p><a href="mailto:NorseHorse@norsehor.se">NorseHorse@norsehor.se</a> &middot; <a href="/terms">Terms</a></p>
+</main>
+</body>
+</html>

@@ -1,0 +1,10 @@
+config.php
+apns_config.php
+fcm_config.php
+mail_config.php
+*.p8
+*service-account*.json
+cache/
+.DS_Store
+xcuserdata/
+*.xcuserstate
