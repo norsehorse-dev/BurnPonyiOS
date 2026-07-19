@@ -61,7 +61,20 @@ struct SettingsView: View {
                 Section("Links") {
                     Link("Website & how-it-works", destination: URL(string: "https://burnpony.app")!)
                     Link("Contact", destination: URL(string: "mailto:NorseHorse@norsehor.se")!)
-                    LabeledContent("Source code", value: String(localized: "With the open-source release"))
+                    Link(destination: URL(string: "https://github.com/norsehorse-dev/BurnPonyiOS")!) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(BurnPonyTheme.ember)
+                            Text("Source code")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(BurnPonyTheme.ink)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(BurnPonyTheme.ember)
+                        }
+                    }
                         .font(.callout)
                 }
 
