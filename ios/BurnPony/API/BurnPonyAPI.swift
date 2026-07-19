@@ -9,9 +9,11 @@
 
 import Foundation
 
+struct CreateNoteResponse: Decodable {
     let id: String
     let managementToken: String
     let expiresAt: String
+
     enum CodingKeys: String, CodingKey {
         case id
         case managementToken = "management_token"
