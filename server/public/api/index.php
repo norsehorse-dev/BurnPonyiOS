@@ -121,6 +121,17 @@ function createNote(PDO $pdo, array $config): never
         jsonOut(400, ['error' => 'bad_receipt_enabled']);
     }
 
+    // Optional time-window: opens the note only after available_in seconds.
+    // Must fall before the note expires, or it could never open.
+    $availableIn = $body['available_in'] ?? null;
+    if ($availableIn !== null) {
+        if (!is_int($availableIn) || $availableIn < 1
+            || $availableIn >= $expiresIn
+            || $availableIn > $config['max_expiry_seconds']) {
+            jsonOut(400, ['error' => 'bad_available_in']);
+        }
+    }
+
     $id = rtrim(strtr(base64_encode(random_bytes(16)), '+/', '-_'), '=');
     $token = bin2hex(random_bytes(32));
     $tokenHash = hash('sha256', $token);
@@ -138,14 +149,27 @@ function createNote(PDO $pdo, array $config): never
         ':hash' => $tokenHash,
     ]);
 
-    $stmt = $pdo->prepare('SELECT expires_at FROM notes WHERE id = :id');
+    if ($availableIn !== null) {
+        $stmt = $pdo->prepare(
+            'INSERT INTO note_schedules (note_id, available_at)
+             VALUES (:id, UTC_TIMESTAMP() + INTERVAL :avail SECOND)'
+        );
+        $stmt->execute([':id' => $id, ':avail' => $availableIn]);
+    }
+
+    $stmt = $pdo->prepare(
+        'SELECT n.expires_at, s.available_at
+         FROM notes n LEFT JOIN note_schedules s ON s.note_id = n.id
+         WHERE n.id = :id'
+    );
     $stmt->execute([':id' => $id]);
-    $expiresAt = $stmt->fetchColumn();
+    $meta = $stmt->fetch();
 
     jsonOut(201, [
         'id' => $id,
         'management_token' => $token,
-        'expires_at' => utcIso($expiresAt),
+        'expires_at' => utcIso($meta['expires_at']),
+        'available_at' => utcIso($meta['available_at'] ?? null),
     ]);
 }
 
@@ -153,10 +177,15 @@ function fetchNote(PDO $pdo, string $id): never
 {
     $pdo->beginTransaction();
     try {
+        // A time-windowed note before its available_at is withheld exactly like a
+        // missing note: the row is simply not returned, so the response stays an
+        // identical 404 and reveals nothing about the note's existence.
         $stmt = $pdo->prepare(
-            'SELECT ciphertext, views_allowed, views_used, receipt_enabled
-             FROM notes
-             WHERE id = :id AND ciphertext IS NOT NULL AND expires_at > UTC_TIMESTAMP()
+            'SELECT n.ciphertext, n.views_allowed, n.views_used, n.receipt_enabled
+             FROM notes n
+             LEFT JOIN note_schedules s ON s.note_id = n.id
+             WHERE n.id = :id AND n.ciphertext IS NOT NULL AND n.expires_at > UTC_TIMESTAMP()
+               AND (s.available_at IS NULL OR s.available_at <= UTC_TIMESTAMP())
              FOR UPDATE'
         );
         $stmt->execute([':id' => $id]);
@@ -224,10 +253,11 @@ function noteStatus(PDO $pdo, string $id): never
         notFound();
     }
     $stmt = $pdo->prepare(
-        'SELECT views_allowed, views_used, receipt_enabled, created_at, expires_at, burned_at,
-                (ciphertext IS NULL) AS burned
-         FROM notes
-         WHERE id = :id AND management_token_hash = :hash'
+        'SELECT n.views_allowed, n.views_used, n.receipt_enabled, n.created_at, n.expires_at, n.burned_at,
+                (n.ciphertext IS NULL) AS burned, s.available_at
+         FROM notes n
+         LEFT JOIN note_schedules s ON s.note_id = n.id
+         WHERE n.id = :id AND n.management_token_hash = :hash'
     );
     $stmt->execute([':id' => $id, ':hash' => hash('sha256', $token)]);
     $row = $stmt->fetch();
@@ -251,6 +281,7 @@ function noteStatus(PDO $pdo, string $id): never
         'burned' => (int) $row['burned'] === 1,
         'created_at' => utcIso($row['created_at']),
         'expires_at' => utcIso($row['expires_at']),
+        'available_at' => utcIso($row['available_at'] ?? null),
         'burned_at' => utcIso($row['burned_at']),
         'receipts' => $receipts,
     ]);

@@ -18,9 +18,10 @@ return [
     // Creation rate limit per hashed IP per hour.
     'create_limit_per_hour' => 30,
 
-    // Ciphertext envelope size ceiling in bytes. 300000 comfortably holds a
-    // 50000-character note after encryption and base64.
-    'max_ciphertext_bytes' => 300_000,
+    // Ciphertext envelope size ceiling in bytes. Version 2 envelopes need
+    // more room than v1 did (a double-bottom note carries three padded
+    // slots); 524288 is what burnpony.app runs.
+    'max_ciphertext_bytes' => 524_288,
 
     // View and expiry policy. Expiry values are seconds; the API clamps
     // every request to this range.

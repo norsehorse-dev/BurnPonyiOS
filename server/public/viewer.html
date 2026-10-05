@@ -37,6 +37,10 @@
   .notice.receipt { color:var(--accent); border-color:#54321E; }
   .err { color:var(--danger); font-size:14px; margin:0 0 12px; }
   pre#note { background:#0B0A10; border:1px solid var(--line); border-radius:9px; padding:14px; white-space:pre-wrap; word-break:break-word; font:15px/1.5 ui-monospace,Menlo,monospace; color:var(--ink); margin:0 0 14px; min-height:52px; }
+  /* "Discourage copying": the sender set ns on this note. The text stays real
+     text, so screen readers, translation and pinch-zoom reflow still work -
+     only selection and the long-press callout are suppressed. */
+  pre#note.noselect { user-select:none; -webkit-user-select:none; -moz-user-select:none; -ms-user-select:none; -webkit-touch-callout:none; }
   .countdown { font-size:13px; color:var(--accent); margin:0 0 12px; }
   .row { display:flex; gap:10px; }
   .row button { flex:1; }
@@ -47,6 +51,8 @@
   details { margin-bottom:10px; }
   summary { cursor:pointer; color:var(--dim); }
   #reportBox { margin-top:12px; }
+  .shareRow { border:1px solid var(--line); border-radius:9px; padding:12px; margin-bottom:12px; }
+  .shareRow label { display:block; font-size:12px; color:var(--dim); margin:0 0 4px; text-transform:uppercase; letter-spacing:.04em; }
   .hidden { display:none !important; }
 </style>
 </head>
@@ -96,18 +102,26 @@
     <button id="decryptBtn"></button>
   </div>
 
+  <div class="card hidden" id="stateThreshold">
+    <h1 id="thresholdH1"></h1>
+    <p id="thresholdP"></p>
+    <div id="shareRows"></div>
+    <button id="addShareBtn" class="secondary"></button>
+    <p class="err hidden" id="thrErr"></p>
+    <button id="revealThrBtn"></button>
+  </div>
+
   <div class="card hidden" id="stateRevealed">
     <div class="notice receipt hidden" id="receiptPost"></div>
     <pre id="note"></pre>
     <p class="countdown hidden" id="countdown"></p>
-    <div class="row">
+    <div class="row" id="revealActions">
       <button id="copyBtn" class="secondary"></button>
     </div>
   </div>
 
   <div class="card hidden" id="stateHidden">
     <h1 id="hiddenH1"></h1>
-    <p id="hiddenP"></p>
   </div>
 </main>
 
@@ -191,8 +205,14 @@ async function bpDeriveKey(fragmentKey, salt, password) {
     hkdfKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
-async function bpEncrypt(text, autoHideSeconds, fragmentKey, salt, nonce, password) {
-  const payload = JSON.stringify({ v: 1, t: text, ah: autoHideSeconds });
+// noSelect ("Discourage copying") rides INSIDE the encrypted payload, exactly
+// like autoHideSeconds, so the relay never learns which notes carry it. The key
+// is emitted only when the flag is on, so a note without it is byte-identical
+// to every note created before the field existed.
+async function bpEncrypt(text, autoHideSeconds, fragmentKey, salt, nonce, password, noSelect) {
+  const payloadObj = { v: 1, t: text, ah: autoHideSeconds };
+  if (noSelect === true) payloadObj.ns = true;
+  const payload = JSON.stringify(payloadObj);
   const key = await bpDeriveKey(fragmentKey, salt, password);
   const ct = new Uint8Array(await crypto.subtle.encrypt(
     { name: "AES-GCM", iv: nonce }, key, new TextEncoder().encode(payload)));
@@ -215,7 +235,138 @@ async function bpDecrypt(envelope, fragmentKey, password) {
     { name: "AES-GCM", iv: nonce }, key, ct));
   const payload = JSON.parse(new TextDecoder().decode(pt));
   if (payload.v !== 1) throw new Error("unsupported payload version");
+  // ns is absent on every note created before the flag existed. Callers must
+  // treat it as a strict boolean: `payload.ns === true`, never truthiness.
   return payload;
+}
+
+// ===========================================================================
+// Envelope v2: multi-reader threshold unlock and double-bottom (decoy) notes.
+// Frozen cross-implementation format, proven byte-for-byte against Python,
+// Swift, and Kotlin by burnpony_v2_vectors.json. Pure WebCrypto, no WASM.
+// ===========================================================================
+const BP2_DECOY_SLOTS = 3;
+
+// base64url decode without the 32-byte fragment-key length check.
+function bp2B64urlDecode(s) {
+  let t = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (t.length % 4 !== 0) t += "=";
+  return bpB64Decode(t);
+}
+
+function bp2Concat() {
+  let n = 0;
+  for (const a of arguments) n += a.length;
+  const out = new Uint8Array(n);
+  let k = 0;
+  for (const a of arguments) { out.set(a, k); k += a.length; }
+  return out;
+}
+
+async function bp2Pbkdf2(pwBytes, salt) {
+  const k = await crypto.subtle.importKey("raw", pwBytes, "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: salt, iterations: BP_PBKDF2_ITERATIONS }, k, 256));
+}
+
+async function bp2Hkdf(ikm, salt, info) {
+  const k = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: salt, info: info }, k, 256));
+}
+
+async function bp2AesDecrypt(keyBytes, nonce, ctTag) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: nonce, tagLength: 128 }, k, ctTag));
+}
+
+// Shamir Secret Sharing over GF(2^8), reduction poly 0x11b, generator 3.
+const BP2_GF_EXP = new Uint8Array(512), BP2_GF_LOG = new Uint8Array(256);
+(function () {
+  const xtime = (a) => { a <<= 1; if (a & 0x100) a ^= 0x11b; return a & 0xff; };
+  let x = 1;
+  for (let i = 0; i < 255; i++) { BP2_GF_EXP[i] = x; BP2_GF_LOG[x] = i; x ^= xtime(x); }
+  for (let i = 255; i < 512; i++) BP2_GF_EXP[i] = BP2_GF_EXP[i - 255];
+})();
+const bp2GfMul = (a, b) => (a === 0 || b === 0) ? 0 : BP2_GF_EXP[BP2_GF_LOG[a] + BP2_GF_LOG[b]];
+const bp2GfInv = (a) => BP2_GF_EXP[255 - BP2_GF_LOG[a]];
+
+function bp2SssCombine(shares) { // shares: [[x, Uint8Array]]
+  const len = shares[0][1].length, out = new Uint8Array(len);
+  for (let j = 0; j < len; j++) {
+    let acc = 0;
+    for (let i = 0; i < shares.length; i++) {
+      const xi = shares[i][0], yi = shares[i][1];
+      let num = 1, den = 1;
+      for (let m = 0; m < shares.length; m++) {
+        if (m === i) continue;
+        const xm = shares[m][0];
+        num = bp2GfMul(num, xm); den = bp2GfMul(den, xi ^ xm);
+      }
+      acc ^= bp2GfMul(yi[j], bp2GfMul(num, bp2GfInv(den)));
+    }
+    out[j] = acc;
+  }
+  return out;
+}
+
+// Parse a share fragment record: magic(0x02) t n x flags [salt(16) nonce(12) gcm(share) | share]
+async function bp2UnwrapShare(fragment, password) {
+  const blob = bp2B64urlDecode(fragment);
+  if (blob.length < 5 || blob[0] !== 0x02) throw new Error("not a v2 share");
+  const t = blob[1], n = blob[2], x = blob[3], flags = blob[4], body = blob.slice(5);
+  if (flags & 0x01) {
+    const salt = body.slice(0, 16), wn = body.slice(16, 28), wrapped = body.slice(28);
+    const wkey = await bp2Hkdf(await bp2Pbkdf2(new TextEncoder().encode(bpCanonicalPassword(password || "")), salt),
+      salt, new TextEncoder().encode("BurnPony-v2-share"));
+    return { t: t, n: n, x: x, share: await bp2AesDecrypt(wkey, wn, wrapped) };
+  }
+  return { t: t, n: n, x: x, share: body };
+}
+
+// A single-payload v2 note (plain no-password, or a reconstructed threshold master).
+async function bp2SingleDecrypt(envelope, masterOrKey) {
+  const salt = bpB64Decode(envelope.salt), nonce = bpB64Decode(envelope.nonce), ct = bpB64Decode(envelope.ct);
+  const key = await bp2Hkdf(masterOrKey, salt, new TextEncoder().encode("BurnPony-v2-key"));
+  const payload = JSON.parse(new TextDecoder().decode(await bp2AesDecrypt(key, nonce, ct)));
+  if (payload.v !== 2) throw new Error("unsupported payload version");
+  return payload;
+}
+
+async function bp2SlotKey(fragmentKey, salt, password, index) {
+  const ikm = bp2Concat(fragmentKey, await bp2Pbkdf2(new TextEncoder().encode(bpCanonicalPassword(password)), salt));
+  return bp2Hkdf(ikm, salt, bp2Concat(new TextEncoder().encode("BurnPony-v2-slot"), new Uint8Array([index])));
+}
+
+// Double-bottom note: try each slot; return the first that authenticates. A
+// wrong password fails every slot identically, so nothing reveals whether a
+// second (or third) compartment exists.
+async function bp2DecoyDecrypt(envelope, fragmentKey, password) {
+  const ct = bpB64Decode(envelope.ct), salt = bpB64Decode(envelope.salt);
+  const slotLen = ct.length / BP2_DECOY_SLOTS;
+  for (let i = 0; i < BP2_DECOY_SLOTS; i++) {
+    const slot = ct.slice(i * slotLen, (i + 1) * slotLen);
+    try {
+      const block = await bp2AesDecrypt(await bp2SlotKey(fragmentKey, salt, password, i), slot.slice(0, 12), slot.slice(12));
+      const dv = new DataView(block.buffer, block.byteOffset, block.byteLength);
+      const len = dv.getUint32(0, false);
+      const payload = JSON.parse(new TextDecoder().decode(block.slice(4, 4 + len)));
+      if (payload.v !== 2) throw new Error("unsupported payload version");
+      return payload;
+    } catch (e) { /* try the next slot */ }
+  }
+  throw new Error("wrong password");
+}
+
+// Version-aware dispatch used by the reveal flow.
+async function bpDecryptEnvelope(envelope, fragment, password) {
+  if (envelope.v === 1) return bpDecrypt(envelope, fragment.key, password);
+  if (envelope.v === 2) {
+    if (envelope.pw) return bp2DecoyDecrypt(envelope, fragment.key, password);
+    return bp2SingleDecrypt(envelope, fragment.key);
+  }
+  throw new Error("unsupported envelope version");
 }
 
 </script>
@@ -246,12 +397,11 @@ const BP_STRINGS = {
     unlockBtn: "Unlock",
     unlocking: "Unlocking\u2026",
     receiptPost: "The sender was notified when you opened this note.",
-    countdown: "Auto-hides in {s}s. Hiding clears the screen; it cannot prevent copies made while visible.",
+    countdown: "The sender set this note to hide in {s}s.",
     copyBtn: "Copy Text",
     copied: "Copied",
     copyFailed: "Copy failed - select the text manually",
     hiddenH1: "Note hidden",
-    hiddenP: "The sender set this note to clear from the screen after a countdown. Hiding keeps the note from lingering on a visible screen; it is not protection against copies made while it was visible. Reload the link to try again, but if the view limit is used up, the note is gone.",
     howSummary: "How this works, honestly",
     howBody: "Notes are encrypted with AES-256-GCM before upload. The key travels only in the URL fragment (after the #), which browsers do not transmit. An optional passphrase is stretched with PBKDF2 on your device and mixed into the key. The server stores ciphertext it cannot decrypt and deletes it when views run out or time expires. Limits worth knowing: whoever has the full link (and passphrase, if set) can read the note, and a recipient can always copy or photograph a note while it is visible. Self-destruction limits future access; it does not control the moment of reading. You can audit this entire page with View Source.",
     reportLink: "Report abuse",
@@ -260,8 +410,30 @@ const BP_STRINGS = {
     reportSend: "Send report",
     reportDone: "Report received. Thank you.",
     getApp: "Get BurnPony",
+    thresholdH1: "This note needs several keys",
+    thresholdP: "This note requires {t} of {n} keys to open. You hold one; add the others below.",
+    thrYourKey: "Your key",
+    thrOtherKey: "Another key",
+    thrSelfValue: "(your key, from this link)",
+    thrLinkPlaceholder: "Paste a BurnPony link",
+    thrPwPlaceholder: "Passphrase for this key (if any)",
+    addShareBtn: "Add another key",
+    revealThrBtn: "Reveal Note",
+    thrNeedMore: "Not enough valid keys yet. Check the links and passphrases.",
+    thrFailed: "Could not unlock. Check the links and passphrases.",
   },
   "de": {
+    thresholdH1: "Diese Notiz benötigt mehrere Schlüssel",
+    thresholdP: "Diese Notiz benötigt {t} von {n} Schlüsseln zum Öffnen. Du hast einen; füge die anderen unten hinzu.",
+    thrYourKey: "Dein Schlüssel",
+    thrOtherKey: "Weiterer Schlüssel",
+    thrSelfValue: "(dein Schlüssel, aus diesem Link)",
+    thrLinkPlaceholder: "BurnPony-Link einfügen",
+    thrPwPlaceholder: "Passphrase für diesen Schlüssel (falls vorhanden)",
+    addShareBtn: "Weiteren Schlüssel hinzufügen",
+    revealThrBtn: "Notiz anzeigen",
+    thrNeedMore: "Noch nicht genügend gültige Schlüssel. Prüfe die Links und Passphrasen.",
+    thrFailed: "Konnte nicht entsperrt werden. Prüfe die Links und Passphrasen.",
     tagline: "private Notiz",
     incompleteH1: "Dieser Link ist unvollst\u00e4ndig",
     incompleteP: "Der Teil des Links nach dem # ist der Entschl\u00fcsselungsschl\u00fcssel, und er fehlt oder ist besch\u00e4digt. Bitte den Absender, den vollst\u00e4ndigen Link zu teilen. Ohne ihn kann niemand die Notiz lesen, auch dieser Server nicht.",
@@ -285,12 +457,11 @@ const BP_STRINGS = {
     unlockBtn: "Entsperren",
     unlocking: "Wird entsperrt\u2026",
     receiptPost: "Der Absender wurde benachrichtigt, als du diese Notiz ge\u00f6ffnet hast.",
-    countdown: "Wird in {s} s ausgeblendet. Das Ausblenden leert den Bildschirm; Kopien w\u00e4hrend der Anzeige kann es nicht verhindern.",
+    countdown: "Der Absender hat eingestellt, dass diese Notiz in {s} s ausgeblendet wird.",
     copyBtn: "Text kopieren",
     copied: "Kopiert",
     copyFailed: "Kopieren fehlgeschlagen - Text bitte manuell markieren",
     hiddenH1: "Notiz ausgeblendet",
-    hiddenP: "Der Absender hat eingestellt, dass diese Notiz nach einem Countdown vom Bildschirm verschwindet. Das Ausblenden verhindert, dass die Notiz sichtbar liegen bleibt; es sch\u00fctzt nicht vor Kopien, die w\u00e4hrend der Anzeige gemacht wurden. Lade den Link neu, um es erneut zu versuchen. Ist das Ansichtslimit aufgebraucht, ist die Notiz weg.",
     howSummary: "Wie das hier ehrlich funktioniert",
     howBody: "Notizen werden vor dem Hochladen mit AES-256-GCM verschl\u00fcsselt. Der Schl\u00fcssel reist nur im URL-Fragment (nach dem #), das Browser nicht \u00fcbertragen. Eine optionale Passphrase wird auf deinem Ger\u00e4t mit PBKDF2 gestreckt und in den Schl\u00fcssel eingemischt. Der Server speichert Chiffretext, den er nicht entschl\u00fcsseln kann, und l\u00f6scht ihn, wenn die Ansichten aufgebraucht sind oder die Zeit abl\u00e4uft. Wichtige Grenzen: Wer den vollst\u00e4ndigen Link (und die Passphrase, falls gesetzt) hat, kann die Notiz lesen, und ein Empf\u00e4nger kann eine sichtbare Notiz immer kopieren oder fotografieren. Selbstzerst\u00f6rung begrenzt den k\u00fcnftigen Zugriff; den Moment des Lesens kontrolliert sie nicht. Du kannst diese gesamte Seite \u00fcber die Quelltextansicht pr\u00fcfen.",
     reportLink: "Missbrauch melden",
@@ -301,6 +472,17 @@ const BP_STRINGS = {
     getApp: "BurnPony holen",
   },
   "es": {
+    thresholdH1: "Esta nota necesita varias llaves",
+    thresholdP: "Esta nota requiere {t} de {n} llaves para abrirse. Tú tienes una; añade las demás abajo.",
+    thrYourKey: "Tu llave",
+    thrOtherKey: "Otra llave",
+    thrSelfValue: "(tu llave, de este enlace)",
+    thrLinkPlaceholder: "Pega un enlace de BurnPony",
+    thrPwPlaceholder: "Frase de contraseña para esta llave (si tiene)",
+    addShareBtn: "Añadir otra llave",
+    revealThrBtn: "Revelar nota",
+    thrNeedMore: "Aún no hay suficientes llaves válidas. Revisa los enlaces y las frases de contraseña.",
+    thrFailed: "No se pudo desbloquear. Revisa los enlaces y las frases de contraseña.",
     tagline: "nota privada",
     incompleteH1: "Este enlace est\u00e1 incompleto",
     incompleteP: "La parte del enlace despu\u00e9s del # es la clave de descifrado, y falta o est\u00e1 da\u00f1ada. Pide al remitente que comparta el enlace completo. Sin \u00e9l, nadie puede leer la nota, ni siquiera este servidor.",
@@ -324,12 +506,11 @@ const BP_STRINGS = {
     unlockBtn: "Desbloquear",
     unlocking: "Desbloqueando\u2026",
     receiptPost: "El remitente fue notificado cuando abriste esta nota.",
-    countdown: "Se oculta en {s} s. Ocultar limpia la pantalla; no puede impedir copias hechas mientras era visible.",
+    countdown: "El remitente configur\u00f3 esta nota para ocultarse en {s} s.",
     copyBtn: "Copiar texto",
     copied: "Copiado",
     copyFailed: "Error al copiar: selecciona el texto manualmente",
     hiddenH1: "Nota oculta",
-    hiddenP: "El remitente configur\u00f3 esta nota para borrarse de la pantalla tras una cuenta atr\u00e1s. Ocultarla evita que quede visible en pantalla; no protege contra copias hechas mientras era visible. Recarga el enlace para intentarlo de nuevo, pero si el l\u00edmite de visualizaciones se agot\u00f3, la nota ya no existe.",
     howSummary: "C\u00f3mo funciona esto, honestamente",
     howBody: "Las notas se cifran con AES-256-GCM antes de subirse. La clave viaja solo en el fragmento de la URL (despu\u00e9s del #), que los navegadores no transmiten. Una frase de contrase\u00f1a opcional se refuerza con PBKDF2 en tu dispositivo y se mezcla con la clave. El servidor almacena texto cifrado que no puede descifrar y lo elimina cuando se agotan las visualizaciones o expira el tiempo. L\u00edmites que conviene saber: quien tenga el enlace completo (y la frase, si existe) puede leer la nota, y un destinatario siempre puede copiar o fotografiar una nota mientras es visible. La autodestrucci\u00f3n limita el acceso futuro; no controla el momento de la lectura. Puedes auditar esta p\u00e1gina completa con Ver c\u00f3digo fuente.",
     reportLink: "Denunciar abuso",
@@ -340,6 +521,17 @@ const BP_STRINGS = {
     getApp: "Consigue BurnPony",
   },
   "fr": {
+    thresholdH1: "Cette note nécessite plusieurs clés",
+    thresholdP: "Cette note nécessite {t} clés sur {n} pour s'ouvrir. Vous en avez une ; ajoutez les autres ci-dessous.",
+    thrYourKey: "Votre clé",
+    thrOtherKey: "Une autre clé",
+    thrSelfValue: "(votre clé, depuis ce lien)",
+    thrLinkPlaceholder: "Collez un lien BurnPony",
+    thrPwPlaceholder: "Phrase secrète pour cette clé (le cas échéant)",
+    addShareBtn: "Ajouter une autre clé",
+    revealThrBtn: "Révéler la note",
+    thrNeedMore: "Pas encore assez de clés valides. Vérifiez les liens et les phrases secrètes.",
+    thrFailed: "Déverrouillage impossible. Vérifiez les liens et les phrases secrètes.",
     tagline: "note priv\u00e9e",
     incompleteH1: "Ce lien est incomplet",
     incompleteP: "La partie du lien apr\u00e8s le # est la cl\u00e9 de d\u00e9chiffrement, et elle est manquante ou endommag\u00e9e. Demandez \u00e0 l'exp\u00e9diteur de partager le lien complet. Sans elle, personne ne peut lire la note, pas m\u00eame ce serveur.",
@@ -363,12 +555,11 @@ const BP_STRINGS = {
     unlockBtn: "D\u00e9verrouiller",
     unlocking: "D\u00e9verrouillage\u2026",
     receiptPost: "L'exp\u00e9diteur a \u00e9t\u00e9 averti quand vous avez ouvert cette note.",
-    countdown: "Masquage dans {s} s. Le masquage efface l'\u00e9cran ; il ne peut pas emp\u00eacher les copies faites pendant l'affichage.",
+    countdown: "L'exp\u00e9diteur a r\u00e9gl\u00e9 cette note pour se masquer dans {s} s.",
     copyBtn: "Copier le texte",
     copied: "Copi\u00e9",
     copyFailed: "\u00c9chec de la copie - s\u00e9lectionnez le texte manuellement",
     hiddenH1: "Note masqu\u00e9e",
-    hiddenP: "L'exp\u00e9diteur a r\u00e9gl\u00e9 cette note pour qu'elle s'efface de l'\u00e9cran apr\u00e8s un compte \u00e0 rebours. Le masquage \u00e9vite que la note reste affich\u00e9e ; il ne prot\u00e8ge pas contre les copies faites pendant qu'elle \u00e9tait visible. Rechargez le lien pour r\u00e9essayer, mais si la limite de vues est atteinte, la note a disparu.",
     howSummary: "Comment \u00e7a marche, honn\u00eatement",
     howBody: "Les notes sont chiffr\u00e9es en AES-256-GCM avant l'envoi. La cl\u00e9 ne voyage que dans le fragment d'URL (apr\u00e8s le #), que les navigateurs ne transmettent pas. Une phrase secr\u00e8te optionnelle est renforc\u00e9e par PBKDF2 sur votre appareil et m\u00e9lang\u00e9e \u00e0 la cl\u00e9. Le serveur stocke un texte chiffr\u00e9 qu'il ne peut pas d\u00e9chiffrer et le supprime quand les vues sont \u00e9puis\u00e9es ou le d\u00e9lai expir\u00e9. Limites \u00e0 conna\u00eetre : quiconque poss\u00e8de le lien complet (et la phrase secr\u00e8te, le cas \u00e9ch\u00e9ant) peut lire la note, et un destinataire peut toujours copier ou photographier une note visible. L'autodestruction limite l'acc\u00e8s futur ; elle ne contr\u00f4le pas le moment de la lecture. Vous pouvez auditer toute cette page via l'affichage du code source.",
     reportLink: "Signaler un abus",
@@ -379,6 +570,17 @@ const BP_STRINGS = {
     getApp: "Obtenir BurnPony",
   },
   "it": {
+    thresholdH1: "Questa nota richiede più chiavi",
+    thresholdP: "Questa nota richiede {t} chiavi su {n} per aprirsi. Tu ne hai una; aggiungi le altre qui sotto.",
+    thrYourKey: "La tua chiave",
+    thrOtherKey: "Un'altra chiave",
+    thrSelfValue: "(la tua chiave, da questo link)",
+    thrLinkPlaceholder: "Incolla un link BurnPony",
+    thrPwPlaceholder: "Passphrase per questa chiave (se presente)",
+    addShareBtn: "Aggiungi un'altra chiave",
+    revealThrBtn: "Rivela la nota",
+    thrNeedMore: "Chiavi valide non ancora sufficienti. Controlla i link e le passphrase.",
+    thrFailed: "Impossibile sbloccare. Controlla i link e le passphrase.",
     tagline: "nota privata",
     incompleteH1: "Questo link \u00e8 incompleto",
     incompleteP: "La parte del link dopo il # \u00e8 la chiave di decifrazione, ed \u00e8 mancante o danneggiata. Chiedi al mittente di condividere il link completo. Senza di essa nessuno pu\u00f2 leggere la nota, nemmeno questo server.",
@@ -402,12 +604,11 @@ const BP_STRINGS = {
     unlockBtn: "Sblocca",
     unlocking: "Sblocco\u2026",
     receiptPost: "Il mittente \u00e8 stato avvisato quando hai aperto questa nota.",
-    countdown: "Si nasconde tra {s} s. Nascondere pulisce lo schermo; non pu\u00f2 impedire copie fatte mentre era visibile.",
+    countdown: "Il mittente ha impostato questa nota per nascondersi tra {s} s.",
     copyBtn: "Copia testo",
     copied: "Copiato",
     copyFailed: "Copia non riuscita: seleziona il testo manualmente",
     hiddenH1: "Nota nascosta",
-    hiddenP: "Il mittente ha impostato questa nota per cancellarsi dallo schermo dopo un conto alla rovescia. Nasconderla evita che resti visibile; non protegge dalle copie fatte mentre era visibile. Ricarica il link per riprovare, ma se il limite di visualizzazioni \u00e8 esaurito, la nota non c'\u00e8 pi\u00f9.",
     howSummary: "Come funziona, onestamente",
     howBody: "Le note vengono cifrate con AES-256-GCM prima del caricamento. La chiave viaggia solo nel frammento dell'URL (dopo il #), che i browser non trasmettono. Una passphrase opzionale viene rafforzata con PBKDF2 sul tuo dispositivo e mescolata alla chiave. Il server conserva testo cifrato che non pu\u00f2 decifrare e lo elimina quando le visualizzazioni finiscono o il tempo scade. Limiti da conoscere: chi possiede il link completo (e la passphrase, se impostata) pu\u00f2 leggere la nota, e un destinatario pu\u00f2 sempre copiare o fotografare una nota mentre \u00e8 visibile. L'autodistruzione limita l'accesso futuro; non controlla il momento della lettura. Puoi verificare l'intera pagina con Visualizza sorgente.",
     reportLink: "Segnala un abuso",
@@ -418,6 +619,17 @@ const BP_STRINGS = {
     getApp: "Ottieni BurnPony",
   },
   "ja": {
+    thresholdH1: "このノートには複数の鍵が必要です",
+    thresholdP: "このノートを開くには{n}個中{t}個の鍵が必要です。あなたは1つを持っています。残りを下に追加してください。",
+    thrYourKey: "あなたの鍵",
+    thrOtherKey: "別の鍵",
+    thrSelfValue: "(このリンクにあるあなたの鍵)",
+    thrLinkPlaceholder: "BurnPony のリンクを貼り付け",
+    thrPwPlaceholder: "この鍵のパスフレーズ（設定されている場合）",
+    addShareBtn: "鍵を追加",
+    revealThrBtn: "ノートを表示",
+    thrNeedMore: "有効な鍵がまだ足りません。リンクとパスフレーズを確認してください。",
+    thrFailed: "解除できませんでした。リンクとパスフレーズを確認してください。",
     tagline: "\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30ce\u30fc\u30c8",
     incompleteH1: "\u30ea\u30f3\u30af\u304c\u4e0d\u5b8c\u5168\u3067\u3059",
     incompleteP: "\u30ea\u30f3\u30af\u306e # \u4ee5\u964d\u306e\u90e8\u5206\u304c\u5fa9\u53f7\u9375\u3067\u3059\u304c\u3001\u6b20\u843d\u3057\u3066\u3044\u308b\u304b\u58ca\u308c\u3066\u3044\u307e\u3059\u3002\u9001\u4fe1\u8005\u306b\u5b8c\u5168\u306a\u30ea\u30f3\u30af\u306e\u5171\u6709\u3092\u4f9d\u983c\u3057\u3066\u304f\u3060\u3055\u3044\u3002\u9375\u304c\u306a\u3051\u308c\u3070\u3001\u3053\u306e\u30b5\u30fc\u30d0\u30fc\u3092\u542b\u3081\u8ab0\u3082\u30ce\u30fc\u30c8\u3092\u8aad\u3080\u3053\u3068\u306f\u3067\u304d\u307e\u305b\u3093\u3002",
@@ -441,12 +653,11 @@ const BP_STRINGS = {
     unlockBtn: "\u89e3\u9320",
     unlocking: "\u89e3\u9320\u4e2d\u2026",
     receiptPost: "\u3053\u306e\u30ce\u30fc\u30c8\u3092\u958b\u3044\u305f\u3053\u3068\u304c\u9001\u4fe1\u8005\u306b\u901a\u77e5\u3055\u308c\u307e\u3057\u305f\u3002",
-    countdown: "\u3042\u3068 {s} \u79d2\u3067\u81ea\u52d5\u7684\u306b\u96a0\u308c\u307e\u3059\u3002\u975e\u8868\u793a\u306f\u753b\u9762\u3092\u6d88\u3059\u3060\u3051\u3067\u3001\u8868\u793a\u4e2d\u306e\u30b3\u30d4\u30fc\u306f\u9632\u3052\u307e\u305b\u3093\u3002",
+    countdown: "\u9001\u4fe1\u8005\u306e\u8a2d\u5b9a\u306b\u3088\u308a\u3001\u3042\u3068 {s} \u79d2\u3067\u975e\u8868\u793a\u306b\u306a\u308a\u307e\u3059\u3002",
     copyBtn: "\u30c6\u30ad\u30b9\u30c8\u3092\u30b3\u30d4\u30fc",
     copied: "\u30b3\u30d4\u30fc\u3057\u307e\u3057\u305f",
     copyFailed: "\u30b3\u30d4\u30fc\u306b\u5931\u6557\u3057\u307e\u3057\u305f\u3002\u624b\u52d5\u3067\u9078\u629e\u3057\u3066\u304f\u3060\u3055\u3044",
     hiddenH1: "\u30ce\u30fc\u30c8\u306f\u975e\u8868\u793a\u306b\u306a\u308a\u307e\u3057\u305f",
-    hiddenP: "\u9001\u4fe1\u8005\u306e\u8a2d\u5b9a\u306b\u3088\u308a\u3001\u30ab\u30a6\u30f3\u30c8\u30c0\u30a6\u30f3\u5f8c\u306b\u753b\u9762\u304b\u3089\u6d88\u3048\u307e\u3057\u305f\u3002\u975e\u8868\u793a\u306f\u30ce\u30fc\u30c8\u304c\u753b\u9762\u306b\u6b8b\u308a\u7d9a\u3051\u306a\u3044\u305f\u3081\u306e\u3082\u306e\u3067\u3001\u8868\u793a\u4e2d\u306b\u4f5c\u3089\u308c\u305f\u30b3\u30d4\u30fc\u3092\u9632\u3050\u3082\u306e\u3067\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u30ea\u30f3\u30af\u3092\u518d\u8aad\u307f\u8fbc\u307f\u3059\u308c\u3070\u518d\u8868\u793a\u3067\u304d\u307e\u3059\u304c\u3001\u95b2\u89a7\u56de\u6570\u3092\u4f7f\u3044\u5207\u3063\u305f\u5834\u5408\u3001\u30ce\u30fc\u30c8\u306f\u5b58\u5728\u3057\u307e\u305b\u3093\u3002",
     howSummary: "\u4ed5\u7d44\u307f\u306e\u6b63\u76f4\u306a\u8aac\u660e",
     howBody: "\u30ce\u30fc\u30c8\u306f\u30a2\u30c3\u30d7\u30ed\u30fc\u30c9\u524d\u306b AES-256-GCM \u3067\u6697\u53f7\u5316\u3055\u308c\u307e\u3059\u3002\u9375\u306f URL \u30d5\u30e9\u30b0\u30e1\u30f3\u30c8\uff08# \u306e\u5f8c\uff09\u306b\u306e\u307f\u542b\u307e\u308c\u3001\u30d6\u30e9\u30a6\u30b6\u306f\u3053\u308c\u3092\u9001\u4fe1\u3057\u307e\u305b\u3093\u3002\u4efb\u610f\u306e\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\u306f\u7aef\u672b\u4e0a\u3067 PBKDF2 \u306b\u3088\u308a\u5f37\u5316\u3055\u308c\u3001\u9375\u306b\u6df7\u305c\u8fbc\u307e\u308c\u307e\u3059\u3002\u30b5\u30fc\u30d0\u30fc\u306f\u5fa9\u53f7\u3067\u304d\u306a\u3044\u6697\u53f7\u6587\u3092\u4fdd\u5b58\u3057\u3001\u95b2\u89a7\u56de\u6570\u304c\u5c3d\u304d\u308b\u304b\u671f\u9650\u304c\u5207\u308c\u308b\u3068\u524a\u9664\u3057\u307e\u3059\u3002\u77e5\u3063\u3066\u304a\u304f\u3079\u304d\u9650\u754c\uff1a\u5b8c\u5168\u306a\u30ea\u30f3\u30af\uff08\u3068\u8a2d\u5b9a\u3055\u308c\u3066\u3044\u308c\u3070\u30d1\u30b9\u30d5\u30ec\u30fc\u30ba\uff09\u3092\u6301\u3064\u4eba\u306f\u8ab0\u3067\u3082\u30ce\u30fc\u30c8\u3092\u8aad\u3081\u3001\u53d7\u4fe1\u8005\u306f\u8868\u793a\u4e2d\u306e\u30ce\u30fc\u30c8\u3092\u3044\u3064\u3067\u3082\u30b3\u30d4\u30fc\u3084\u64ae\u5f71\u3067\u304d\u307e\u3059\u3002\u81ea\u52d5\u6d88\u6ec5\u306f\u5c06\u6765\u306e\u30a2\u30af\u30bb\u30b9\u3092\u5236\u9650\u3059\u308b\u3082\u306e\u3067\u3001\u8aad\u307e\u308c\u308b\u77ac\u9593\u3092\u5236\u5fa1\u3059\u308b\u3082\u306e\u3067\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u3053\u306e\u30da\u30fc\u30b8\u5168\u4f53\u306f\u30bd\u30fc\u30b9\u8868\u793a\u3067\u691c\u8a3c\u3067\u304d\u307e\u3059\u3002",
     reportLink: "\u4e0d\u6b63\u5229\u7528\u3092\u5831\u544a",
@@ -457,6 +668,17 @@ const BP_STRINGS = {
     getApp: "BurnPony \u3092\u5165\u624b",
   },
   "pt-BR": {
+    thresholdH1: "Esta nota precisa de várias chaves",
+    thresholdP: "Esta nota exige {t} de {n} chaves para abrir. Você tem uma; adicione as outras abaixo.",
+    thrYourKey: "Sua chave",
+    thrOtherKey: "Outra chave",
+    thrSelfValue: "(sua chave, deste link)",
+    thrLinkPlaceholder: "Cole um link do BurnPony",
+    thrPwPlaceholder: "Senha para esta chave (se houver)",
+    addShareBtn: "Adicionar outra chave",
+    revealThrBtn: "Revelar nota",
+    thrNeedMore: "Ainda não há chaves válidas suficientes. Verifique os links e as senhas.",
+    thrFailed: "Não foi possível abrir. Verifique os links e as senhas.",
     tagline: "nota privada",
     incompleteH1: "Este link est\u00e1 incompleto",
     incompleteP: "A parte do link depois do # \u00e9 a chave de descriptografia, e ela est\u00e1 faltando ou danificada. Pe\u00e7a ao remetente para compartilhar o link completo. Sem ela, ningu\u00e9m pode ler a nota, nem mesmo este servidor.",
@@ -480,12 +702,11 @@ const BP_STRINGS = {
     unlockBtn: "Desbloquear",
     unlocking: "Desbloqueando\u2026",
     receiptPost: "O remetente foi notificado quando voc\u00ea abriu esta nota.",
-    countdown: "Oculta em {s} s. Ocultar limpa a tela; n\u00e3o pode impedir c\u00f3pias feitas enquanto estava vis\u00edvel.",
+    countdown: "O remetente configurou esta nota para ocultar em {s} s.",
     copyBtn: "Copiar texto",
     copied: "Copiado",
     copyFailed: "Falha ao copiar - selecione o texto manualmente",
     hiddenH1: "Nota oculta",
-    hiddenP: "O remetente configurou esta nota para sumir da tela ap\u00f3s uma contagem regressiva. Ocultar evita que a nota fique vis\u00edvel na tela; n\u00e3o protege contra c\u00f3pias feitas enquanto estava vis\u00edvel. Recarregue o link para tentar de novo, mas se o limite de visualiza\u00e7\u00f5es acabou, a nota se foi.",
     howSummary: "Como isso funciona, honestamente",
     howBody: "As notas s\u00e3o criptografadas com AES-256-GCM antes do envio. A chave viaja apenas no fragmento da URL (depois do #), que os navegadores n\u00e3o transmitem. Uma senha opcional \u00e9 refor\u00e7ada com PBKDF2 no seu dispositivo e misturada \u00e0 chave. O servidor armazena texto cifrado que n\u00e3o consegue descriptografar e o exclui quando as visualiza\u00e7\u00f5es acabam ou o prazo expira. Limites que vale saber: quem tiver o link completo (e a senha, se houver) pode ler a nota, e um destinat\u00e1rio sempre pode copiar ou fotografar uma nota enquanto ela est\u00e1 vis\u00edvel. A autodestrui\u00e7\u00e3o limita o acesso futuro; ela n\u00e3o controla o momento da leitura. Voc\u00ea pode auditar esta p\u00e1gina inteira com Exibir c\u00f3digo-fonte.",
     reportLink: "Denunciar abuso",
@@ -496,6 +717,17 @@ const BP_STRINGS = {
     getApp: "Baixe o BurnPony",
   },
   "ru": {
+    thresholdH1: "Для этой записки нужно несколько ключей",
+    thresholdP: "Чтобы открыть записку, нужно {t} из {n} ключей. У вас есть один; добавьте остальные ниже.",
+    thrYourKey: "Ваш ключ",
+    thrOtherKey: "Ещё один ключ",
+    thrSelfValue: "(ваш ключ, из этой ссылки)",
+    thrLinkPlaceholder: "Вставьте ссылку BurnPony",
+    thrPwPlaceholder: "Парольная фраза для этого ключа (если есть)",
+    addShareBtn: "Добавить ещё ключ",
+    revealThrBtn: "Показать записку",
+    thrNeedMore: "Пока недостаточно действительных ключей. Проверьте ссылки и парольные фразы.",
+    thrFailed: "Не удалось открыть. Проверьте ссылки и парольные фразы.",
     tagline: "\u043f\u0440\u0438\u0432\u0430\u0442\u043d\u0430\u044f \u0437\u0430\u043f\u0438\u0441\u043a\u0430",
     incompleteH1: "\u042d\u0442\u0430 \u0441\u0441\u044b\u043b\u043a\u0430 \u043d\u0435\u043f\u043e\u043b\u043d\u0430\u044f",
     incompleteP: "\u0427\u0430\u0441\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0438 \u043f\u043e\u0441\u043b\u0435 # \u2014 \u044d\u0442\u043e \u043a\u043b\u044e\u0447 \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043e\u0432\u043a\u0438, \u0438 \u043e\u043d \u043e\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u043b\u0438 \u043f\u043e\u0432\u0440\u0435\u0436\u0434\u0451\u043d. \u041f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044f \u043f\u043e\u0434\u0435\u043b\u0438\u0442\u044c\u0441\u044f \u043f\u043e\u043b\u043d\u043e\u0439 \u0441\u0441\u044b\u043b\u043a\u043e\u0439. \u0411\u0435\u0437 \u043d\u0435\u0433\u043e \u0437\u0430\u043f\u0438\u0441\u043a\u0443 \u043d\u0435 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0435\u0442 \u043d\u0438\u043a\u0442\u043e, \u0432\u043a\u043b\u044e\u0447\u0430\u044f \u044d\u0442\u043e\u0442 \u0441\u0435\u0440\u0432\u0435\u0440.",
@@ -519,12 +751,11 @@ const BP_STRINGS = {
     unlockBtn: "\u0420\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u0442\u044c",
     unlocking: "\u0420\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0430\u2026",
     receiptPost: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u0431\u044b\u043b \u0443\u0432\u0435\u0434\u043e\u043c\u043b\u0451\u043d, \u043a\u043e\u0433\u0434\u0430 \u0432\u044b \u043e\u0442\u043a\u0440\u044b\u043b\u0438 \u044d\u0442\u0443 \u0437\u0430\u043f\u0438\u0441\u043a\u0443.",
-    countdown: "\u0421\u043a\u0440\u043e\u0435\u0442\u0441\u044f \u0447\u0435\u0440\u0435\u0437 {s} \u0441. \u0421\u043a\u0440\u044b\u0442\u0438\u0435 \u043e\u0447\u0438\u0449\u0430\u0435\u0442 \u044d\u043a\u0440\u0430\u043d; \u043e\u043d\u043e \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u043f\u0440\u0435\u0434\u043e\u0442\u0432\u0440\u0430\u0442\u0438\u0442\u044c \u043a\u043e\u043f\u0438\u0438, \u0441\u0434\u0435\u043b\u0430\u043d\u043d\u044b\u0435 \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430.",
+    countdown: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0438\u043b \u0441\u043a\u0440\u044b\u0442\u0438\u0435 \u0437\u0430\u043f\u0438\u0441\u043a\u0438 \u0447\u0435\u0440\u0435\u0437 {s} \u0441.",
     copyBtn: "\u0421\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0442\u0435\u043a\u0441\u0442",
     copied: "\u0421\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u043d\u043e",
     copyFailed: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u2014 \u0432\u044b\u0434\u0435\u043b\u0438\u0442\u0435 \u0442\u0435\u043a\u0441\u0442 \u0432\u0440\u0443\u0447\u043d\u0443\u044e",
     hiddenH1: "\u0417\u0430\u043f\u0438\u0441\u043a\u0430 \u0441\u043a\u0440\u044b\u0442\u0430",
-    hiddenP: "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u0435\u043b\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0438\u043b \u0437\u0430\u043f\u0438\u0441\u043a\u0443 \u0442\u0430\u043a, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0430 \u0438\u0441\u0447\u0435\u0437\u043b\u0430 \u0441 \u044d\u043a\u0440\u0430\u043d\u0430 \u043f\u043e\u0441\u043b\u0435 \u043e\u0431\u0440\u0430\u0442\u043d\u043e\u0433\u043e \u043e\u0442\u0441\u0447\u0451\u0442\u0430. \u0421\u043a\u0440\u044b\u0442\u0438\u0435 \u043d\u0435 \u0434\u0430\u0451\u0442 \u0437\u0430\u043f\u0438\u0441\u043a\u0435 \u043e\u0441\u0442\u0430\u0432\u0430\u0442\u044c\u0441\u044f \u043d\u0430 \u0432\u0438\u0434\u0443; \u043e\u043d\u043e \u043d\u0435 \u0437\u0430\u0449\u0438\u0449\u0430\u0435\u0442 \u043e\u0442 \u043a\u043e\u043f\u0438\u0439, \u0441\u0434\u0435\u043b\u0430\u043d\u043d\u044b\u0445 \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430. \u041f\u0435\u0440\u0435\u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0443, \u0447\u0442\u043e\u0431\u044b \u043f\u043e\u043f\u0440\u043e\u0431\u043e\u0432\u0430\u0442\u044c \u0441\u043d\u043e\u0432\u0430, \u043d\u043e \u0435\u0441\u043b\u0438 \u043b\u0438\u043c\u0438\u0442 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u043e\u0432 \u0438\u0441\u0447\u0435\u0440\u043f\u0430\u043d, \u0437\u0430\u043f\u0438\u0441\u043a\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0442.",
     howSummary: "\u041a\u0430\u043a \u044d\u0442\u043e \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442, \u0447\u0435\u0441\u0442\u043d\u043e",
     howBody: "\u0417\u0430\u043f\u0438\u0441\u043a\u0438 \u0448\u0438\u0444\u0440\u0443\u044e\u0442\u0441\u044f AES-256-GCM \u043f\u0435\u0440\u0435\u0434 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u043e\u0439. \u041a\u043b\u044e\u0447 \u043f\u0435\u0440\u0435\u0434\u0430\u0451\u0442\u0441\u044f \u0442\u043e\u043b\u044c\u043a\u043e \u0432\u043e \u0444\u0440\u0430\u0433\u043c\u0435\u043d\u0442\u0435 URL (\u043f\u043e\u0441\u043b\u0435 #), \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u044b \u043d\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u043b\u044f\u044e\u0442. \u041d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u0430\u044f \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430 \u0443\u0441\u0438\u043b\u0438\u0432\u0430\u0435\u0442\u0441\u044f PBKDF2 \u043d\u0430 \u0432\u0430\u0448\u0435\u043c \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0435 \u0438 \u043f\u043e\u0434\u043c\u0435\u0448\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u0432 \u043a\u043b\u044e\u0447. \u0421\u0435\u0440\u0432\u0435\u0440 \u0445\u0440\u0430\u043d\u0438\u0442 \u0448\u0438\u0444\u0440\u043e\u0442\u0435\u043a\u0441\u0442, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043e\u0432\u0430\u0442\u044c, \u0438 \u0443\u0434\u0430\u043b\u044f\u0435\u0442 \u0435\u0433\u043e, \u043a\u043e\u0433\u0434\u0430 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u044b \u0437\u0430\u043a\u0430\u043d\u0447\u0438\u0432\u0430\u044e\u0442\u0441\u044f \u0438\u043b\u0438 \u0438\u0441\u0442\u0435\u043a\u0430\u0435\u0442 \u0441\u0440\u043e\u043a. \u0412\u0430\u0436\u043d\u044b\u0435 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f: \u043b\u044e\u0431\u043e\u0439, \u0443 \u043a\u043e\u0433\u043e \u0435\u0441\u0442\u044c \u043f\u043e\u043b\u043d\u0430\u044f \u0441\u0441\u044b\u043b\u043a\u0430 (\u0438 \u043a\u043e\u0434\u043e\u0432\u0430\u044f \u0444\u0440\u0430\u0437\u0430, \u0435\u0441\u043b\u0438 \u0437\u0430\u0434\u0430\u043d\u0430), \u043c\u043e\u0436\u0435\u0442 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c \u0437\u0430\u043f\u0438\u0441\u043a\u0443, \u0430 \u043f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u044c \u0432\u0441\u0435\u0433\u0434\u0430 \u043c\u043e\u0436\u0435\u0442 \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0438\u043b\u0438 \u0441\u0444\u043e\u0442\u043e\u0433\u0440\u0430\u0444\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0432\u0438\u0434\u0438\u043c\u0443\u044e \u0437\u0430\u043f\u0438\u0441\u043a\u0443. \u0421\u0430\u043c\u043e\u0443\u043d\u0438\u0447\u0442\u043e\u0436\u0435\u043d\u0438\u0435 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0438\u0432\u0430\u0435\u0442 \u0431\u0443\u0434\u0443\u0449\u0438\u0439 \u0434\u043e\u0441\u0442\u0443\u043f; \u043c\u043e\u043c\u0435\u043d\u0442 \u0447\u0442\u0435\u043d\u0438\u044f \u043e\u043d\u043e \u043d\u0435 \u043a\u043e\u043d\u0442\u0440\u043e\u043b\u0438\u0440\u0443\u0435\u0442. \u0412\u0441\u044e \u044d\u0442\u0443 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443 \u043c\u043e\u0436\u043d\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u0447\u0435\u0440\u0435\u0437 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440 \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u0433\u043e \u043a\u043e\u0434\u0430.",
     reportLink: "\u0421\u043e\u043e\u0431\u0449\u0438\u0442\u044c \u043e \u043d\u0430\u0440\u0443\u0448\u0435\u043d\u0438\u0438",
@@ -535,6 +766,17 @@ const BP_STRINGS = {
     getApp: "\u0421\u043a\u0430\u0447\u0430\u0442\u044c BurnPony",
   },
   "zh-Hans": {
+    thresholdH1: "此纸条需要多个密钥",
+    thresholdP: "打开此纸条需要 {n} 个密钥中的 {t} 个。你持有一个；在下方添加其余密钥。",
+    thrYourKey: "你的密钥",
+    thrOtherKey: "另一个密钥",
+    thrSelfValue: "（你的密钥，来自此链接）",
+    thrLinkPlaceholder: "粘贴 BurnPony 链接",
+    thrPwPlaceholder: "此密钥的口令（如有）",
+    addShareBtn: "添加另一个密钥",
+    revealThrBtn: "显示纸条",
+    thrNeedMore: "有效密钥还不够。请检查链接和口令。",
+    thrFailed: "无法解锁。请检查链接和口令。",
     tagline: "\u79c1\u5bc6\u7eb8\u6761",
     incompleteH1: "\u6b64\u94fe\u63a5\u4e0d\u5b8c\u6574",
     incompleteP: "\u94fe\u63a5\u4e2d # \u4e4b\u540e\u7684\u90e8\u5206\u662f\u89e3\u5bc6\u5bc6\u94a5\uff0c\u5b83\u7f3a\u5931\u6216\u5df2\u635f\u574f\u3002\u8bf7\u8ba9\u53d1\u4ef6\u4eba\u5206\u4eab\u5b8c\u6574\u94fe\u63a5\u3002\u6ca1\u6709\u5b83\uff0c\u4efb\u4f55\u4eba\u90fd\u65e0\u6cd5\u8bfb\u53d6\u8fd9\u5f20\u7eb8\u6761\uff0c\u5305\u62ec\u672c\u670d\u52a1\u5668\u3002",
@@ -558,12 +800,11 @@ const BP_STRINGS = {
     unlockBtn: "\u89e3\u9501",
     unlocking: "\u89e3\u9501\u4e2d\u2026",
     receiptPost: "\u4f60\u6253\u5f00\u8fd9\u5f20\u7eb8\u6761\u65f6\uff0c\u53d1\u4ef6\u4eba\u5df2\u6536\u5230\u901a\u77e5\u3002",
-    countdown: "{s} \u79d2\u540e\u81ea\u52a8\u9690\u85cf\u3002\u9690\u85cf\u53ea\u662f\u6e05\u7a7a\u5c4f\u5e55\uff0c\u65e0\u6cd5\u963b\u6b62\u663e\u793a\u671f\u95f4\u7684\u590d\u5236\u3002",
+    countdown: "\u53d1\u4ef6\u4eba\u8bbe\u7f6e\u4e86 {s} \u79d2\u540e\u9690\u85cf\u8fd9\u5f20\u7eb8\u6761\u3002",
     copyBtn: "\u590d\u5236\u6587\u672c",
     copied: "\u5df2\u590d\u5236",
     copyFailed: "\u590d\u5236\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u9009\u62e9\u6587\u672c",
     hiddenH1: "\u7eb8\u6761\u5df2\u9690\u85cf",
-    hiddenP: "\u53d1\u4ef6\u4eba\u8bbe\u7f6e\u4e86\u5012\u8ba1\u65f6\u540e\u4ece\u5c4f\u5e55\u4e0a\u6e05\u9664\u8fd9\u5f20\u7eb8\u6761\u3002\u9690\u85cf\u53ea\u662f\u907f\u514d\u7eb8\u6761\u957f\u65f6\u95f4\u7559\u5728\u5c4f\u5e55\u4e0a\uff0c\u5e76\u4e0d\u80fd\u9632\u6b62\u663e\u793a\u671f\u95f4\u88ab\u590d\u5236\u3002\u91cd\u65b0\u52a0\u8f7d\u94fe\u63a5\u53ef\u4ee5\u518d\u8bd5\u4e00\u6b21\uff0c\u4f46\u5982\u679c\u67e5\u770b\u6b21\u6570\u5df2\u7528\u5b8c\uff0c\u7eb8\u6761\u5c31\u4e0d\u5b58\u5728\u4e86\u3002",
     howSummary: "\u5766\u8bda\u5730\u8bf4\u8bf4\u8fd9\u662f\u600e\u4e48\u5de5\u4f5c\u7684",
     howBody: "\u7eb8\u6761\u5728\u4e0a\u4f20\u524d\u7528 AES-256-GCM \u52a0\u5bc6\u3002\u5bc6\u94a5\u53ea\u5b58\u5728\u4e8e URL \u7247\u6bb5\uff08# \u4e4b\u540e\uff09\u4e2d\uff0c\u6d4f\u89c8\u5668\u4e0d\u4f1a\u4f20\u8f93\u5b83\u3002\u53ef\u9009\u7684\u53e3\u4ee4\u77ed\u8bed\u5728\u4f60\u7684\u8bbe\u5907\u4e0a\u7528 PBKDF2 \u5f3a\u5316\u540e\u6df7\u5165\u5bc6\u94a5\u3002\u670d\u52a1\u5668\u5b58\u50a8\u81ea\u5df1\u65e0\u6cd5\u89e3\u5bc6\u7684\u5bc6\u6587\uff0c\u5e76\u5728\u67e5\u770b\u6b21\u6570\u7528\u5b8c\u6216\u5230\u671f\u65f6\u5220\u9664\u5b83\u3002\u503c\u5f97\u4e86\u89e3\u7684\u9650\u5236\uff1a\u62e5\u6709\u5b8c\u6574\u94fe\u63a5\uff08\u4ee5\u53ca\u53e3\u4ee4\u77ed\u8bed\uff0c\u5982\u6709\uff09\u7684\u4efb\u4f55\u4eba\u90fd\u80fd\u8bfb\u53d6\u7eb8\u6761\uff0c\u6536\u4ef6\u4eba\u603b\u53ef\u4ee5\u5728\u7eb8\u6761\u53ef\u89c1\u65f6\u590d\u5236\u6216\u62cd\u7167\u3002\u81ea\u6bc1\u9650\u5236\u7684\u662f\u672a\u6765\u7684\u8bbf\u95ee\uff0c\u800c\u4e0d\u662f\u9605\u8bfb\u7684\u90a3\u4e00\u523b\u3002\u4f60\u53ef\u4ee5\u901a\u8fc7\u67e5\u770b\u6e90\u4ee3\u7801\u5ba1\u8ba1\u6574\u4e2a\u9875\u9762\u3002",
     reportLink: "\u4e3e\u62a5\u6ee5\u7528",
@@ -587,8 +828,9 @@ const BP_I18N_MAP = {
   goneH1: "goneH1", goneP: "goneP",
   networkH1: "networkH1", networkP: "networkP", retryBtn: "retryBtn",
   passwordH1: "passwordH1", passwordP: "passwordP", pwErr: "pwErr", decryptBtn: "unlockBtn",
+  thresholdH1: "thresholdH1", addShareBtn: "addShareBtn", revealThrBtn: "revealThrBtn",
   receiptPost: "receiptPost", copyBtn: "copyBtn",
-  hiddenH1: "hiddenH1", hiddenP: "hiddenP",
+  hiddenH1: "hiddenH1",
   howSummary: "howSummary", howBody: "howBody",
   reportLink: "reportLink", termsLink: "termsLink", reportSend: "reportSend",
   reportDone: "reportDone",
@@ -637,17 +879,25 @@ function bpParseFragment(hash) {
   const dot = raw.indexOf(".");
   const keyPart = dot === -1 ? raw : raw.slice(0, dot);
   const flags = dot === -1 ? "" : raw.slice(dot + 1);
-  let key;
+  let bytes;
   try {
-    key = bpFragmentDecode(keyPart);
+    bytes = bp2B64urlDecode(keyPart);
   } catch (e) {
     return null;
   }
-  return { key: key, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+  // A plain fragment key is exactly 32 bytes. A v2 threshold share is a longer
+  // record whose first byte is the 0x02 magic. Length disambiguates cleanly.
+  if (bytes.length === 32) {
+    return { kind: "key", key: bytes, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+  }
+  if (bytes.length >= 5 && bytes[0] === 0x02) {
+    return { kind: "share", shareFragment: keyPart, t: bytes[1], n: bytes[2], wrapped: (bytes[4] & 1) === 1 };
+  }
+  return null;
 }
 
 const bpStates = ["stateIncomplete", "stateWarning", "stateLoading", "stateGone",
-                  "stateNetwork", "statePassword", "stateRevealed", "stateHidden"];
+                  "stateNetwork", "statePassword", "stateThreshold", "stateRevealed", "stateHidden"];
 
 function bpShow(stateId) {
   for (const id of bpStates) {
@@ -660,45 +910,53 @@ let bpFragment = null;
 let bpEnvelope = null;
 let bpServerReceipt = false;
 
-async function bpFetchAndDecrypt() {
+// Fetch the opaque envelope. This is the one server call and it consumes a
+// view server-side, so it runs only when the reader commits to opening.
+async function bpFetchEnvelope() {
   bpShow("stateLoading");
   let resp;
   try {
     resp = await fetch("/api/notes/" + bpNoteId, { cache: "no-store" });
   } catch (e) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
   if (resp.status === 404) {
     bpShow("stateGone");
-    return;
+    return null;
   }
   if (!resp.ok) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
-  let body;
   try {
-    body = await resp.json();
-    bpEnvelope = JSON.parse(body.ciphertext);
+    const body = await resp.json();
+    bpServerReceipt = body.receipt_enabled === true;
+    return JSON.parse(body.ciphertext);
   } catch (e) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
-  bpServerReceipt = body.receipt_enabled === true;
+}
+
+async function bpFetchAndDecrypt() {
+  const env = await bpFetchEnvelope();
+  if (!env) return;
+  bpEnvelope = env;
   await bpTryDecrypt(document.getElementById("pwInput").value || null);
 }
 
 async function bpTryDecrypt(password) {
-  if (bpEnvelope && bpEnvelope.pw && (password === null || password === "")) {
+  const needsPassword = bpEnvelope && bpEnvelope.pw;
+  if (needsPassword && (password === null || password === "")) {
     bpShow("statePassword");
     return;
   }
   let payload;
   try {
-    payload = await bpDecrypt(bpEnvelope, bpFragment.key, password);
+    payload = await bpDecryptEnvelope(bpEnvelope, bpFragment, password);
   } catch (e) {
-    if (bpEnvelope && bpEnvelope.pw) {
+    if (needsPassword) {
       const attempted = document.getElementById("pwInput").value !== ""
         || document.getElementById("pwInput2").value !== "";
       bpShow("statePassword");
@@ -711,9 +969,119 @@ async function bpTryDecrypt(password) {
   bpReveal(payload);
 }
 
+// Threshold notes: collect t of n share links (plus each share's password, if
+// set), reconstruct the master secret on this device, then fetch and decrypt.
+let bpShareRowCount = 0;
+function bpAddShareRow(isSelf) {
+  const wrap = document.getElementById("shareRows");
+  const row = document.createElement("div");
+  row.className = "shareRow";
+  const linkLabel = document.createElement("label");
+  linkLabel.textContent = isSelf ? (bpT.thrYourKey || "Your key") : (bpT.thrOtherKey || "Another key");
+  const link = document.createElement("input");
+  link.type = "text";
+  link.className = "thrLink";
+  if (isSelf) {
+    link.value = bpT.thrSelfValue || "(your key, from this link)";
+    link.disabled = true;
+    link.dataset.self = "1";
+  } else {
+    link.placeholder = bpT.thrLinkPlaceholder || "Paste a BurnPony link";
+  }
+  const pwLabel = document.createElement("label");
+  pwLabel.textContent = bpT.pwPlaceholder || "Passphrase";
+  const pw = document.createElement("input");
+  pw.type = "password";
+  pw.className = "thrPw";
+  pw.autocomplete = "off";
+  pw.placeholder = bpT.thrPwPlaceholder || "Passphrase for this key (if any)";
+  row.appendChild(linkLabel); row.appendChild(link);
+  row.appendChild(pwLabel); row.appendChild(pw);
+  wrap.appendChild(row);
+  bpShareRowCount += 1;
+}
+
+function bpThresholdFragmentFromLink(s) {
+  s = (s || "").trim();
+  const h = s.indexOf("#");
+  if (h >= 0) s = s.slice(h + 1);
+  return s.split(".")[0];
+}
+
+async function bpThresholdReveal() {
+  const btn = document.getElementById("revealThrBtn");
+  const err = document.getElementById("thrErr");
+  btn.disabled = true;
+  err.classList.add("hidden");
+  const need = bpFragment.t;
+  try {
+    const rows = document.querySelectorAll("#shareRows .shareRow");
+    const collected = [];
+    for (const row of rows) {
+      const linkEl = row.querySelector(".thrLink");
+      const pwEl = row.querySelector(".thrPw");
+      const frag = linkEl.dataset.self ? bpFragment.shareFragment : bpThresholdFragmentFromLink(linkEl.value);
+      if (!frag) continue;
+      let u;
+      try { u = await bp2UnwrapShare(frag, pwEl.value); } catch (e) { continue; }
+      if (!collected.some((c) => c[0] === u.x)) collected.push([u.x, u.share]);
+    }
+    if (collected.length < need) {
+      err.textContent = (bpT.thrNeedMore || "Not enough valid keys yet. Check the links and passphrases.");
+      err.classList.remove("hidden");
+      btn.disabled = false;
+      return;
+    }
+    const master = bp2SssCombine(collected.slice(0, need));
+    const env = await bpFetchEnvelope();
+    if (!env) { btn.disabled = false; return; }
+    bpEnvelope = env;
+    bpReveal(await bp2SingleDecrypt(env, master));
+  } catch (e) {
+    err.textContent = (bpT.thrFailed || "Could not unlock. Check the links and passphrases.");
+    err.classList.remove("hidden");
+    btn.disabled = false;
+  }
+}
+
+function bpSetupThreshold() {
+  document.getElementById("thresholdP").textContent =
+    (bpT.thresholdP || "This note requires {t} of {n} keys to open. You hold one; add the others below.")
+      .replace("{t}", bpFragment.t).replace("{n}", bpFragment.n);
+  bpAddShareRow(true);
+  for (let i = 1; i < bpFragment.t; i++) bpAddShareRow(false);
+  document.getElementById("addShareBtn").addEventListener("click", () => bpAddShareRow(false));
+  document.getElementById("revealThrBtn").addEventListener("click", bpThresholdReveal);
+  bpShow("stateThreshold");
+}
+
+// Events that would hand the note straight to the clipboard or a drag target.
+// Scoped to the note element, never the document: the abuse-report textarea
+// and the rest of the page must keep working normally.
+const BP_NOSELECT_EVENTS = ["contextmenu", "copy", "cut", "selectstart", "dragstart"];
+function bpBlockEvent(e) { e.preventDefault(); return false; }
+
+function bpApplyNoSelect(on) {
+  const note = document.getElementById("note");
+  const actions = document.getElementById("revealActions");
+  note.classList.toggle("noselect", on);
+  // Hide Copy Text rather than leaving a button that silently does nothing.
+  // Nothing is said to the recipient: the honest framing about what this does
+  // and does not stop belongs to the SENDER, who reads it in the app before
+  // switching this on. Telling the reader "a screenshot still works" was
+  // handing them the bypass (Diego, round 3).
+  actions.classList.toggle("hidden", on);
+  for (const type of BP_NOSELECT_EVENTS) {
+    note.removeEventListener(type, bpBlockEvent);
+    if (on) note.addEventListener(type, bpBlockEvent);
+  }
+}
+
 function bpReveal(payload) {
   document.getElementById("note").textContent = payload.t;
   document.getElementById("receiptPost").classList.toggle("hidden", !bpServerReceipt);
+  // Strict === true: an old note has no ns key at all.
+  bpApplyNoSelect(payload.ns === true);
   bpShow("stateRevealed");
   if (Number.isInteger(payload.ah) && payload.ah > 0) {
     let remaining = payload.ah;
@@ -778,6 +1146,20 @@ function bpInit() {
     bpShow("stateIncomplete");
     return;
   }
+  // Wiring common to every note type.
+  document.getElementById("copyBtn").addEventListener("click", bpCopy);
+  document.getElementById("reportLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById("reportBox").classList.toggle("hidden");
+  });
+  document.getElementById("reportSend").addEventListener("click", bpSendReport);
+
+  // A threshold note carries a share, not a key: collect the others first.
+  if (bpFragment.kind === "share") {
+    bpSetupThreshold();
+    return;
+  }
+
   document.getElementById("receiptPre").classList.toggle("hidden", !bpFragment.receiptHint);
   document.getElementById("pwPre").classList.toggle("hidden", !bpFragment.passwordHint);
   document.getElementById("revealBtn").addEventListener("click", bpFetchAndDecrypt);
@@ -793,12 +1175,6 @@ function bpInit() {
   document.getElementById("pwInput2").addEventListener("keydown", (e) => {
     if (e.key === "Enter") bpTryDecrypt(document.getElementById("pwInput2").value);
   });
-  document.getElementById("copyBtn").addEventListener("click", bpCopy);
-  document.getElementById("reportLink").addEventListener("click", (e) => {
-    e.preventDefault();
-    document.getElementById("reportBox").classList.toggle("hidden");
-  });
-  document.getElementById("reportSend").addEventListener("click", bpSendReport);
   bpShow("stateWarning");
 }
 

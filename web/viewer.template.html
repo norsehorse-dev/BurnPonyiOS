@@ -37,6 +37,10 @@
   .notice.receipt { color:var(--accent); border-color:#54321E; }
   .err { color:var(--danger); font-size:14px; margin:0 0 12px; }
   pre#note { background:#0B0A10; border:1px solid var(--line); border-radius:9px; padding:14px; white-space:pre-wrap; word-break:break-word; font:15px/1.5 ui-monospace,Menlo,monospace; color:var(--ink); margin:0 0 14px; min-height:52px; }
+  /* "Discourage copying": the sender set ns on this note. The text stays real
+     text, so screen readers, translation and pinch-zoom reflow still work -
+     only selection and the long-press callout are suppressed. */
+  pre#note.noselect { user-select:none; -webkit-user-select:none; -moz-user-select:none; -ms-user-select:none; -webkit-touch-callout:none; }
   .countdown { font-size:13px; color:var(--accent); margin:0 0 12px; }
   .row { display:flex; gap:10px; }
   .row button { flex:1; }
@@ -47,6 +51,8 @@
   details { margin-bottom:10px; }
   summary { cursor:pointer; color:var(--dim); }
   #reportBox { margin-top:12px; }
+  .shareRow { border:1px solid var(--line); border-radius:9px; padding:12px; margin-bottom:12px; }
+  .shareRow label { display:block; font-size:12px; color:var(--dim); margin:0 0 4px; text-transform:uppercase; letter-spacing:.04em; }
   .hidden { display:none !important; }
 </style>
 </head>
@@ -96,18 +102,26 @@
     <button id="decryptBtn"></button>
   </div>
 
+  <div class="card hidden" id="stateThreshold">
+    <h1 id="thresholdH1"></h1>
+    <p id="thresholdP"></p>
+    <div id="shareRows"></div>
+    <button id="addShareBtn" class="secondary"></button>
+    <p class="err hidden" id="thrErr"></p>
+    <button id="revealThrBtn"></button>
+  </div>
+
   <div class="card hidden" id="stateRevealed">
     <div class="notice receipt hidden" id="receiptPost"></div>
     <pre id="note"></pre>
     <p class="countdown hidden" id="countdown"></p>
-    <div class="row">
+    <div class="row" id="revealActions">
       <button id="copyBtn" class="secondary"></button>
     </div>
   </div>
 
   <div class="card hidden" id="stateHidden">
     <h1 id="hiddenH1"></h1>
-    <p id="hiddenP"></p>
   </div>
 </main>
 
@@ -157,8 +171,9 @@ const BP_I18N_MAP = {
   goneH1: "goneH1", goneP: "goneP",
   networkH1: "networkH1", networkP: "networkP", retryBtn: "retryBtn",
   passwordH1: "passwordH1", passwordP: "passwordP", pwErr: "pwErr", decryptBtn: "unlockBtn",
+  thresholdH1: "thresholdH1", addShareBtn: "addShareBtn", revealThrBtn: "revealThrBtn",
   receiptPost: "receiptPost", copyBtn: "copyBtn",
-  hiddenH1: "hiddenH1", hiddenP: "hiddenP",
+  hiddenH1: "hiddenH1",
   howSummary: "howSummary", howBody: "howBody",
   reportLink: "reportLink", termsLink: "termsLink", reportSend: "reportSend",
   reportDone: "reportDone",
@@ -207,17 +222,25 @@ function bpParseFragment(hash) {
   const dot = raw.indexOf(".");
   const keyPart = dot === -1 ? raw : raw.slice(0, dot);
   const flags = dot === -1 ? "" : raw.slice(dot + 1);
-  let key;
+  let bytes;
   try {
-    key = bpFragmentDecode(keyPart);
+    bytes = bp2B64urlDecode(keyPart);
   } catch (e) {
     return null;
   }
-  return { key: key, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+  // A plain fragment key is exactly 32 bytes. A v2 threshold share is a longer
+  // record whose first byte is the 0x02 magic. Length disambiguates cleanly.
+  if (bytes.length === 32) {
+    return { kind: "key", key: bytes, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+  }
+  if (bytes.length >= 5 && bytes[0] === 0x02) {
+    return { kind: "share", shareFragment: keyPart, t: bytes[1], n: bytes[2], wrapped: (bytes[4] & 1) === 1 };
+  }
+  return null;
 }
 
 const bpStates = ["stateIncomplete", "stateWarning", "stateLoading", "stateGone",
-                  "stateNetwork", "statePassword", "stateRevealed", "stateHidden"];
+                  "stateNetwork", "statePassword", "stateThreshold", "stateRevealed", "stateHidden"];
 
 function bpShow(stateId) {
   for (const id of bpStates) {
@@ -230,45 +253,53 @@ let bpFragment = null;
 let bpEnvelope = null;
 let bpServerReceipt = false;
 
-async function bpFetchAndDecrypt() {
+// Fetch the opaque envelope. This is the one server call and it consumes a
+// view server-side, so it runs only when the reader commits to opening.
+async function bpFetchEnvelope() {
   bpShow("stateLoading");
   let resp;
   try {
     resp = await fetch("/api/notes/" + bpNoteId, { cache: "no-store" });
   } catch (e) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
   if (resp.status === 404) {
     bpShow("stateGone");
-    return;
+    return null;
   }
   if (!resp.ok) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
-  let body;
   try {
-    body = await resp.json();
-    bpEnvelope = JSON.parse(body.ciphertext);
+    const body = await resp.json();
+    bpServerReceipt = body.receipt_enabled === true;
+    return JSON.parse(body.ciphertext);
   } catch (e) {
     bpShow("stateNetwork");
-    return;
+    return null;
   }
-  bpServerReceipt = body.receipt_enabled === true;
+}
+
+async function bpFetchAndDecrypt() {
+  const env = await bpFetchEnvelope();
+  if (!env) return;
+  bpEnvelope = env;
   await bpTryDecrypt(document.getElementById("pwInput").value || null);
 }
 
 async function bpTryDecrypt(password) {
-  if (bpEnvelope && bpEnvelope.pw && (password === null || password === "")) {
+  const needsPassword = bpEnvelope && bpEnvelope.pw;
+  if (needsPassword && (password === null || password === "")) {
     bpShow("statePassword");
     return;
   }
   let payload;
   try {
-    payload = await bpDecrypt(bpEnvelope, bpFragment.key, password);
+    payload = await bpDecryptEnvelope(bpEnvelope, bpFragment, password);
   } catch (e) {
-    if (bpEnvelope && bpEnvelope.pw) {
+    if (needsPassword) {
       const attempted = document.getElementById("pwInput").value !== ""
         || document.getElementById("pwInput2").value !== "";
       bpShow("statePassword");
@@ -281,9 +312,119 @@ async function bpTryDecrypt(password) {
   bpReveal(payload);
 }
 
+// Threshold notes: collect t of n share links (plus each share's password, if
+// set), reconstruct the master secret on this device, then fetch and decrypt.
+let bpShareRowCount = 0;
+function bpAddShareRow(isSelf) {
+  const wrap = document.getElementById("shareRows");
+  const row = document.createElement("div");
+  row.className = "shareRow";
+  const linkLabel = document.createElement("label");
+  linkLabel.textContent = isSelf ? (bpT.thrYourKey || "Your key") : (bpT.thrOtherKey || "Another key");
+  const link = document.createElement("input");
+  link.type = "text";
+  link.className = "thrLink";
+  if (isSelf) {
+    link.value = bpT.thrSelfValue || "(your key, from this link)";
+    link.disabled = true;
+    link.dataset.self = "1";
+  } else {
+    link.placeholder = bpT.thrLinkPlaceholder || "Paste a BurnPony link";
+  }
+  const pwLabel = document.createElement("label");
+  pwLabel.textContent = bpT.pwPlaceholder || "Passphrase";
+  const pw = document.createElement("input");
+  pw.type = "password";
+  pw.className = "thrPw";
+  pw.autocomplete = "off";
+  pw.placeholder = bpT.thrPwPlaceholder || "Passphrase for this key (if any)";
+  row.appendChild(linkLabel); row.appendChild(link);
+  row.appendChild(pwLabel); row.appendChild(pw);
+  wrap.appendChild(row);
+  bpShareRowCount += 1;
+}
+
+function bpThresholdFragmentFromLink(s) {
+  s = (s || "").trim();
+  const h = s.indexOf("#");
+  if (h >= 0) s = s.slice(h + 1);
+  return s.split(".")[0];
+}
+
+async function bpThresholdReveal() {
+  const btn = document.getElementById("revealThrBtn");
+  const err = document.getElementById("thrErr");
+  btn.disabled = true;
+  err.classList.add("hidden");
+  const need = bpFragment.t;
+  try {
+    const rows = document.querySelectorAll("#shareRows .shareRow");
+    const collected = [];
+    for (const row of rows) {
+      const linkEl = row.querySelector(".thrLink");
+      const pwEl = row.querySelector(".thrPw");
+      const frag = linkEl.dataset.self ? bpFragment.shareFragment : bpThresholdFragmentFromLink(linkEl.value);
+      if (!frag) continue;
+      let u;
+      try { u = await bp2UnwrapShare(frag, pwEl.value); } catch (e) { continue; }
+      if (!collected.some((c) => c[0] === u.x)) collected.push([u.x, u.share]);
+    }
+    if (collected.length < need) {
+      err.textContent = (bpT.thrNeedMore || "Not enough valid keys yet. Check the links and passphrases.");
+      err.classList.remove("hidden");
+      btn.disabled = false;
+      return;
+    }
+    const master = bp2SssCombine(collected.slice(0, need));
+    const env = await bpFetchEnvelope();
+    if (!env) { btn.disabled = false; return; }
+    bpEnvelope = env;
+    bpReveal(await bp2SingleDecrypt(env, master));
+  } catch (e) {
+    err.textContent = (bpT.thrFailed || "Could not unlock. Check the links and passphrases.");
+    err.classList.remove("hidden");
+    btn.disabled = false;
+  }
+}
+
+function bpSetupThreshold() {
+  document.getElementById("thresholdP").textContent =
+    (bpT.thresholdP || "This note requires {t} of {n} keys to open. You hold one; add the others below.")
+      .replace("{t}", bpFragment.t).replace("{n}", bpFragment.n);
+  bpAddShareRow(true);
+  for (let i = 1; i < bpFragment.t; i++) bpAddShareRow(false);
+  document.getElementById("addShareBtn").addEventListener("click", () => bpAddShareRow(false));
+  document.getElementById("revealThrBtn").addEventListener("click", bpThresholdReveal);
+  bpShow("stateThreshold");
+}
+
+// Events that would hand the note straight to the clipboard or a drag target.
+// Scoped to the note element, never the document: the abuse-report textarea
+// and the rest of the page must keep working normally.
+const BP_NOSELECT_EVENTS = ["contextmenu", "copy", "cut", "selectstart", "dragstart"];
+function bpBlockEvent(e) { e.preventDefault(); return false; }
+
+function bpApplyNoSelect(on) {
+  const note = document.getElementById("note");
+  const actions = document.getElementById("revealActions");
+  note.classList.toggle("noselect", on);
+  // Hide Copy Text rather than leaving a button that silently does nothing.
+  // Nothing is said to the recipient: the honest framing about what this does
+  // and does not stop belongs to the SENDER, who reads it in the app before
+  // switching this on. Telling the reader "a screenshot still works" was
+  // handing them the bypass (Diego, round 3).
+  actions.classList.toggle("hidden", on);
+  for (const type of BP_NOSELECT_EVENTS) {
+    note.removeEventListener(type, bpBlockEvent);
+    if (on) note.addEventListener(type, bpBlockEvent);
+  }
+}
+
 function bpReveal(payload) {
   document.getElementById("note").textContent = payload.t;
   document.getElementById("receiptPost").classList.toggle("hidden", !bpServerReceipt);
+  // Strict === true: an old note has no ns key at all.
+  bpApplyNoSelect(payload.ns === true);
   bpShow("stateRevealed");
   if (Number.isInteger(payload.ah) && payload.ah > 0) {
     let remaining = payload.ah;
@@ -348,6 +489,20 @@ function bpInit() {
     bpShow("stateIncomplete");
     return;
   }
+  // Wiring common to every note type.
+  document.getElementById("copyBtn").addEventListener("click", bpCopy);
+  document.getElementById("reportLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById("reportBox").classList.toggle("hidden");
+  });
+  document.getElementById("reportSend").addEventListener("click", bpSendReport);
+
+  // A threshold note carries a share, not a key: collect the others first.
+  if (bpFragment.kind === "share") {
+    bpSetupThreshold();
+    return;
+  }
+
   document.getElementById("receiptPre").classList.toggle("hidden", !bpFragment.receiptHint);
   document.getElementById("pwPre").classList.toggle("hidden", !bpFragment.passwordHint);
   document.getElementById("revealBtn").addEventListener("click", bpFetchAndDecrypt);
@@ -363,12 +518,6 @@ function bpInit() {
   document.getElementById("pwInput2").addEventListener("keydown", (e) => {
     if (e.key === "Enter") bpTryDecrypt(document.getElementById("pwInput2").value);
   });
-  document.getElementById("copyBtn").addEventListener("click", bpCopy);
-  document.getElementById("reportLink").addEventListener("click", (e) => {
-    e.preventDefault();
-    document.getElementById("reportBox").classList.toggle("hidden");
-  });
-  document.getElementById("reportSend").addEventListener("click", bpSendReport);
   bpShow("stateWarning");
 }
 

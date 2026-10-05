@@ -39,6 +39,13 @@ if (in_array('-v', $argv ?? [], true)) {
     echo "orphaned fcm registrations: {$orphanFcm}\n";
 }
 
+$orphanSched = $pdo->exec(
+    'DELETE s FROM note_schedules s LEFT JOIN notes n ON n.id = s.note_id WHERE n.id IS NULL'
+);
+if (in_array('-v', $argv ?? [], true)) {
+    echo "orphaned note schedules: {$orphanSched}\n";
+}
+
 $oldReports = $pdo->exec(
     'DELETE FROM abuse_reports WHERE created_at < UTC_TIMESTAMP() - INTERVAL 30 DAY'
 );
