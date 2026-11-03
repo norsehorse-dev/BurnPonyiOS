@@ -180,3 +180,12 @@ Order matters, because the 2.0 API reads note_schedules on every request:
    table.
 
 Existing notes keep working: 1.x envelopes open in the 2.0 viewer unchanged.
+
+## Upgrading to 2.0.1
+
+Copy server/public/viewer.html over the old one. It adds instant open: the
+apps can mark a link (the i flag, see PROTOCOL.md section 1) so the viewer
+opens the note on load instead of showing the confirm screen. Nothing else on
+the server changes. Until you update, your viewer ignores the flag and shows
+the confirm screen as before, so instant-open links still work, just with the
+extra click. server/public/privacy.html also gained the saved-copies wording.

@@ -26,7 +26,7 @@ struct BurnPonyTextView: UIViewRepresentable {
         view.keyboardDismissMode = .interactive
         view.textContainerInset = UIEdgeInsets(top: 8, left: 6, bottom: 8, right: 6)
 
-        // Diego, build 3 feedback: with the keyboard up there was no
+        // Tester feedback, build 3: with the keyboard up there was no
         // discoverable way out, and the keyboard covers the tab bar. A Done
         // bar directly above the keyboard is the reliable fix for a
         // representable; SwiftUI's keyboard toolbar placement is not.

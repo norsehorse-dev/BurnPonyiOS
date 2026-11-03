@@ -23,7 +23,7 @@ enum BurnPonyTheme {
     static let emberDeep = Color(hexValue: 0xEB2F33)
     static let danger = Color(hexValue: 0xEB2F33)
     // Green for the living: Active notes read as alive, not as brand accent
-    // (Diego, build 2 feedback). App-only; the viewer has no Active state.
+    // (tester feedback, build 2). App-only; the viewer has no Active state.
     static let active = Color(hexValue: 0x4CC38A)
     static let buttonInk = Color(hexValue: 0x1A0E08)
     static let fieldBackground = Color(hexValue: 0x0B0A10)

@@ -888,7 +888,11 @@ function bpParseFragment(hash) {
   // A plain fragment key is exactly 32 bytes. A v2 threshold share is a longer
   // record whose first byte is the 0x02 magic. Length disambiguates cleanly.
   if (bytes.length === 32) {
-    return { kind: "key", key: bytes, passwordHint: flags.includes("p"), receiptHint: flags.includes("r") };
+    // "i" = instant open: the sender chose to skip the confirm screen. It is
+    // ignored whenever "r" is present, because the recipient must be told about
+    // a read receipt before the note opens. Unknown letters are ignored.
+    return { kind: "key", key: bytes, passwordHint: flags.includes("p"), receiptHint: flags.includes("r"),
+             instantOpen: flags.includes("i") && !flags.includes("r") };
   }
   if (bytes.length >= 5 && bytes[0] === 0x02) {
     return { kind: "share", shareFragment: keyPart, t: bytes[1], n: bytes[2], wrapped: (bytes[4] & 1) === 1 };
@@ -1069,7 +1073,7 @@ function bpApplyNoSelect(on) {
   // Nothing is said to the recipient: the honest framing about what this does
   // and does not stop belongs to the SENDER, who reads it in the app before
   // switching this on. Telling the reader "a screenshot still works" was
-  // handing them the bypass (Diego, round 3).
+  // handing them the bypass (tester feedback, round 3).
   actions.classList.toggle("hidden", on);
   for (const type of BP_NOSELECT_EVENTS) {
     note.removeEventListener(type, bpBlockEvent);
@@ -1175,6 +1179,12 @@ function bpInit() {
   document.getElementById("pwInput2").addEventListener("keydown", (e) => {
     if (e.key === "Enter") bpTryDecrypt(document.getElementById("pwInput2").value);
   });
+  // Instant open: fetch now instead of waiting for the reveal click. This
+  // consumes the view on load. Passphrase notes land on the passphrase screen.
+  if (bpFragment.instantOpen) {
+    bpFetchAndDecrypt();
+    return;
+  }
   bpShow("stateWarning");
 }
 

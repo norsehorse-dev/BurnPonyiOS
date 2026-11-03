@@ -13,11 +13,13 @@ struct CreateNoteResponse: Decodable {
     let id: String
     let managementToken: String
     let expiresAt: String
+    let availableAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
         case managementToken = "management_token"
         case expiresAt = "expires_at"
+        case availableAt = "available_at"
     }
 }
 
@@ -107,17 +109,35 @@ struct BurnPonyAPI {
         return (data, http.statusCode)
     }
 
-    func createNote(envelope: NoteEnvelope, viewsAllowed: Int, expiresIn: Int, receiptEnabled: Bool) async throws -> CreateNoteResponse {
+    func createNote(envelope: NoteEnvelope, viewsAllowed: Int, expiresIn: Int, receiptEnabled: Bool, availableIn: Int? = nil) async throws -> CreateNoteResponse {
         let envelopeData = try JSONEncoder().encode(envelope)
         guard let envelopeString = String(data: envelopeData, encoding: .utf8) else {
             throw BurnPonyAPIError.badResponse
         }
-        let body: [String: Any] = [
-            "ciphertext": envelopeString,
+        return try await createNote(ciphertext: envelopeString, viewsAllowed: viewsAllowed, expiresIn: expiresIn, receiptEnabled: receiptEnabled, availableIn: availableIn)
+    }
+
+    // Envelope v2 double-bottom notes use the slotted envelope (no server-visible
+    // nonce). It is opaque to the server exactly like the v1 envelope.
+    func createNote(slottedEnvelope: SlottedEnvelope, viewsAllowed: Int, expiresIn: Int, receiptEnabled: Bool, availableIn: Int? = nil) async throws -> CreateNoteResponse {
+        let data = try JSONEncoder().encode(slottedEnvelope)
+        guard let string = String(data: data, encoding: .utf8) else {
+            throw BurnPonyAPIError.badResponse
+        }
+        return try await createNote(ciphertext: string, viewsAllowed: viewsAllowed, expiresIn: expiresIn, receiptEnabled: receiptEnabled, availableIn: availableIn)
+    }
+
+    // Shared POST path: the envelope is already serialized to its JSON string.
+    func createNote(ciphertext: String, viewsAllowed: Int, expiresIn: Int, receiptEnabled: Bool, availableIn: Int? = nil) async throws -> CreateNoteResponse {
+        var body: [String: Any] = [
+            "ciphertext": ciphertext,
             "views_allowed": viewsAllowed,
             "expires_in": expiresIn,
             "receipt_enabled": receiptEnabled,
         ]
+        if let availableIn {
+            body["available_in"] = availableIn
+        }
         var request = URLRequest(url: try endpoint("/notes"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -35,7 +35,7 @@
   <p>The web server writes no access logs for this site. IP addresses are used only as salted hashes in transient rate-limiting state that is deleted within hours, and are never stored with notes or reports.</p>
 
   <h2>The iOS app</h2>
-  <p>The app stores your sent notes' IDs and management tokens on your device only, never note text. It contains no analytics, no advertising, and no third-party SDKs. If you enable read receipts, your device's push token is sent to Apple and to this server solely to deliver the "note was opened" notification.</p>
+  <p>The app stores your sent notes' IDs and management tokens on your device only. It keeps note text only if you turn on Saved copies and choose to keep a copy of a note, and then only on that device, encrypted to a key in the device's secure hardware that is never backed up or synced and only works after biometrics or the passcode. It contains no analytics, no advertising, and no third-party SDKs. If you enable read receipts, your device's push token is sent to Apple and to this server solely to deliver the "note was opened" notification.</p>
 
   <h2>Abuse reports</h2>
   <p>Reports contain the note ID, the optional reason text the reporter typed, and a timestamp. They are deleted within 30 days.</p>

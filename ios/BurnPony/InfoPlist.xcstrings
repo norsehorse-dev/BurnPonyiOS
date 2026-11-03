@@ -1,0 +1,78 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "CFBundleName" : {
+      "comment" : "Bundle name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "BurnPony"
+          }
+        }
+      }
+    },
+    "NSFaceIDUsageDescription" : {
+      "comment" : "Privacy - Face ID Usage Description",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony verwendet Face ID, um gespeicherte Kopien deiner gesendeten Notizen zu entsperren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "BurnPony uses Face ID to unlock saved copies of notes you sent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony usa Face ID para desbloquear las copias guardadas de las notas que enviaste."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony utilise Face ID pour déverrouiller les copies enregistrées des notes que vous avez envoyées."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony usa Face ID per sbloccare le copie salvate delle note che hai inviato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony は、送信したノートの保存コピーのロック解除に Face ID を使用します。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O BurnPony usa o Face ID para desbloquear cópias salvas das notas que você enviou."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony использует Face ID для разблокировки сохранённых копий отправленных вами записок."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BurnPony 使用 Face ID 解锁你所发送纸条的已存副本。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.1"
+}

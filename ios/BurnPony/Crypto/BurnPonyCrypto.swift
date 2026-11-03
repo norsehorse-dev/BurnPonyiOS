@@ -16,13 +16,24 @@ enum BurnPonyLimits {
     static let maxNoteCharacters = 50_000
 }
 
+/// Decrypted note payload: {"v":1,"t":"...","ah":n} plus an optional "ns":true.
+///
+/// ns is "Discourage copying". It rides INSIDE the encrypted payload, exactly
+/// like ah, so the relay never learns which notes carry it. It is optional
+/// because it is absent entirely on every note created before the flag
+/// existed, and absent whenever it is off, which keeps an off note
+/// byte-identical to a pre-flag note and leaves the original
+/// cross-implementation vectors valid unchanged.
 struct NotePayload: Codable, Equatable {
     let v: Int
     let t: String
     let ah: Int
+    let ns: Bool?
 
     var text: String { t }
     var autoHideSeconds: Int { ah }
+    /// Strict: a missing key is off, never truthiness.
+    var noSelect: Bool { ns == true }
 }
 
 struct NoteEnvelope: Codable, Equatable {
@@ -147,10 +158,13 @@ enum BurnPonyCrypto {
 
     // MARK: - Payload serialization
     // Deterministic, byte-compatible with JSON.stringify({v:1,t:text,ah:n})
-    // in the viewer and with the Python vector generator.
+    // in the viewer and with the vector generator. "ns" is appended last and
+    // only when true, so an off note serializes exactly as it did before the
+    // flag existed.
 
-    static func payloadJSON(text: String, autoHideSeconds: Int) -> String {
-        "{\"v\":1,\"t\":\"\(jsonEscape(text))\",\"ah\":\(autoHideSeconds)}"
+    static func payloadJSON(text: String, autoHideSeconds: Int, noSelect: Bool = false) -> String {
+        let head = "{\"v\":1,\"t\":\"\(jsonEscape(text))\",\"ah\":\(autoHideSeconds)"
+        return noSelect ? head + ",\"ns\":true}" : head + "}"
     }
 
     private static func jsonEscape(_ s: String) -> String {
@@ -185,7 +199,7 @@ enum BurnPonyCrypto {
 
     // MARK: - Encrypt
 
-    static func encryptNote(text: String, autoHideSeconds: Int, password: String?) throws -> (envelope: NoteEnvelope, fragmentKey: Data) {
+    static func encryptNote(text: String, autoHideSeconds: Int, password: String?, noSelect: Bool = false) throws -> (envelope: NoteEnvelope, fragmentKey: Data) {
         let key = generateFragmentKey()
         let envelope = try encryptNote(
             text: text,
@@ -193,19 +207,20 @@ enum BurnPonyCrypto {
             fragmentKey: key,
             salt: generateSalt(),
             nonce: generateNonce(),
-            password: password
+            password: password,
+            noSelect: noSelect
         )
         return (envelope, key)
     }
 
-    static func encryptNote(text: String, autoHideSeconds: Int, fragmentKey: Data, salt: Data, nonce: Data, password: String?) throws -> NoteEnvelope {
+    static func encryptNote(text: String, autoHideSeconds: Int, fragmentKey: Data, salt: Data, nonce: Data, password: String?, noSelect: Bool = false) throws -> NoteEnvelope {
         guard text.count <= BurnPonyLimits.maxNoteCharacters else {
             throw BurnPonyCryptoError.encodingFailed
         }
         guard salt.count == saltLength, nonce.count == nonceLength else {
             throw BurnPonyCryptoError.badEnvelope
         }
-        let payload = Data(payloadJSON(text: text, autoHideSeconds: autoHideSeconds).utf8)
+        let payload = Data(payloadJSON(text: text, autoHideSeconds: autoHideSeconds, noSelect: noSelect).utf8)
         let key = try deriveKey(fragmentKey: fragmentKey, salt: salt, password: password)
         let gcmNonce: AES.GCM.Nonce
         do {
@@ -266,20 +281,25 @@ enum BurnPonyCrypto {
     }
 
     // MARK: - Share link assembly
-    // Fragment flags (Phase 3 addendum): .p passphrase set, .r receipts on.
-    // Flags live in the fragment so the server never sees them; they let the
-    // viewer show the passphrase field and receipt disclosure before the
-    // view-consuming reveal tap.
+    // Fragment flags (Phase 3 addendum): .p passphrase set, .r receipts on,
+    // .i instant open (2.0: skip the confirmation screen and reveal as soon as
+    // the link is visited). Flags live in the fragment so the server never
+    // sees them; they let the viewer show the passphrase field and receipt
+    // disclosure before the view-consuming reveal tap. Order is always p, r, i.
+    // A receipt always wins over instant open: the recipient must be told
+    // about the receipt before the note opens, so .i is never emitted with .r.
 
     static func shareLink(baseURL: String, noteID: String, fragmentKey: Data) -> String {
         shareLink(baseURL: baseURL, noteID: noteID, fragmentKey: fragmentKey,
                   hasPassword: false, hasReceipt: false)
     }
 
-    static func shareLink(baseURL: String, noteID: String, fragmentKey: Data, hasPassword: Bool, hasReceipt: Bool) -> String {
+    static func shareLink(baseURL: String, noteID: String, fragmentKey: Data, hasPassword: Bool, hasReceipt: Bool,
+                          instantOpen: Bool = false) -> String {
         var flags = ""
         if hasPassword { flags += "p" }
         if hasReceipt { flags += "r" }
+        if instantOpen && !hasReceipt { flags += "i" }
         let suffix = flags.isEmpty ? "" : "." + flags
         return "\(baseURL)/n/\(noteID)#\(fragmentEncode(fragmentKey))\(suffix)"
     }

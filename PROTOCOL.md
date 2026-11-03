@@ -16,9 +16,15 @@ the ground truth).
 - key: 43 characters of unpadded base64url encoding exactly 32 random bytes,
   generated on the sender's device. This is the fragment key.
 - flags: optional suffix, a period followed by flag letters. p means a
-  passphrase is required; r means the sender enabled a read receipt.
-  Both: .pr. The flags exist so the recipient page can show the passphrase
-  field and the receipt disclosure BEFORE the view-consuming fetch.
+  passphrase is required; r means the sender enabled a read receipt; i
+  means instant open (the sender chose to skip the confirm screen, so the
+  viewer fetches on load). Letters are written in the order p, r, i, for
+  example .pr or .pi. The flags exist so the recipient page can show the
+  passphrase field and the receipt disclosure BEFORE the view-consuming
+  fetch. For that reason i is never combined with r, and a viewer that sees
+  both ignores i. Viewers ignore letters they do not know, so a viewer older
+  than 2.0.1 treats an instant-open link as a normal one. Share links for
+  split-key notes carry no flags.
 
 Everything after # is the URL fragment. Browsers do not send fragments in
 HTTP requests, so the key and flags never reach any server, appear in no

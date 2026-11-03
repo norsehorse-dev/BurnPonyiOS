@@ -9,6 +9,7 @@
 
 import Testing
 import Foundation
+import CryptoKit
 @testable import BurnPony
 
 struct VectorEnvelope: Codable {
@@ -49,6 +50,10 @@ struct PayloadFields: Codable {
     let v: Int
     let t: String
     let ah: Int
+    /// Absent on the five pre-flag vectors, present on v6 and v7.
+    let ns: Bool?
+
+    var noSelect: Bool { ns == true }
 }
 
 struct BurnPonyCryptoVectorTests {
@@ -81,7 +86,8 @@ struct BurnPonyCryptoVectorTests {
             fragmentKey: fragmentKey,
             salt: salt,
             nonce: nonce,
-            password: vector.password
+            password: vector.password,
+            noSelect: fields.noSelect
         )
         #expect(envelope.ct == vector.ciphertext)
         #expect(envelope.pw == vector.envelope.pw)
@@ -105,12 +111,13 @@ struct BurnPonyCryptoVectorTests {
         #expect(payload.v == 1)
         #expect(payload.text == expected.t)
         #expect(payload.autoHideSeconds == expected.ah)
+        #expect(payload.noSelect == expected.noSelect)
     }
 
     @Test(arguments: TestVectors.suite.vectors)
     func payloadSerializationMatchesGroundTruthBytes(vector: Vector) throws {
         let fields = try JSONDecoder().decode(PayloadFields.self, from: Data(vector.plaintextPayload.utf8))
-        let serialized = BurnPonyCrypto.payloadJSON(text: fields.t, autoHideSeconds: fields.ah)
+        let serialized = BurnPonyCrypto.payloadJSON(text: fields.t, autoHideSeconds: fields.ah, noSelect: fields.noSelect)
         #expect(serialized == vector.plaintextPayload)
     }
 }
@@ -315,5 +322,17 @@ struct BurnPonyCryptoRoundTripTests {
         #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: false, hasReceipt: true) == base + ".r")
         #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: true, hasReceipt: true) == base + ".pr")
         #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: false, hasReceipt: false) == base)
+    }
+
+    @Test
+    func shareLinkInstantOpenFlag() {
+        let key = Data(repeating: 0x01, count: 32)
+        let base = "https://burnpony.app/n/abc123XYZ#AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: false, hasReceipt: false, instantOpen: true) == base + ".i")
+        #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: true, hasReceipt: false, instantOpen: true) == base + ".pi")
+        // A receipt wins: the instant-open flag is dropped.
+        #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: false, hasReceipt: true, instantOpen: true) == base + ".r")
+        #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: true, hasReceipt: true, instantOpen: true) == base + ".pr")
+        #expect(BurnPonyCrypto.shareLink(baseURL: "https://burnpony.app", noteID: "abc123XYZ", fragmentKey: key, hasPassword: false, hasReceipt: false, instantOpen: false) == base)
     }
 }

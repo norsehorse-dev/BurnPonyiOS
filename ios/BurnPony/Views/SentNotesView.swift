@@ -5,6 +5,13 @@
 
 import SwiftUI
 import SwiftData
+import LocalAuthentication
+
+/// Decrypted saved copy, held only while its sheet is open.
+private struct OpenedCopy: Identifiable {
+    let id: String
+    let text: String
+}
 
 struct SentNotesView: View {
     @Environment(\.modelContext) private var modelContext
@@ -14,6 +21,7 @@ struct SentNotesView: View {
     @State private var expiryTarget: SentNote?
     @State private var showingClearInactive = false
     @State private var errorMessage: String?
+    @State private var openedCopy: OpenedCopy?
 
     var body: some View {
         NavigationStack {
@@ -23,13 +31,21 @@ struct SentNotesView: View {
                     ContentUnavailableView(
                         "No sent notes",
                         systemImage: "flame",
-                        description: Text("Notes you create appear here with live status. Only the note ID and a management token are stored on this device, never the note text.")
+                        description: Text("Notes you create appear here with live status. Only the note ID and a management token are stored on this device. The note text is kept only if you choose to keep a copy.")
                     )
                 } else {
                     List {
                         ForEach(notes) { note in
                             SentNoteRow(note: note)
                                 .listRowBackground(BurnPonyTheme.panel)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    // Tapping a row that holds a saved copy opens it.
+                                    // The leading swipe stays as a second way in.
+                                    if note.savedCopy != nil {
+                                        Task { await openSavedCopy(note) }
+                                    }
+                                }
                                 .swipeActions(edge: .trailing) {
                                     if note.burned || note.goneFromServer {
                                         Button(role: .destructive) {
@@ -56,6 +72,16 @@ struct SentNotesView: View {
                                         }
                                         .tint(BurnPonyTheme.ember)
                                     }
+                                    // Offered on burned and expired notes too:
+                                    // rereading after the burn is the point.
+                                    if note.savedCopy != nil {
+                                        Button {
+                                            Task { await openSavedCopy(note) }
+                                        } label: {
+                                            Label("Show saved copy", systemImage: "doc.text")
+                                        }
+                                        .tint(BurnPonyTheme.active)
+                                    }
                                 }
                         }
                     }
@@ -63,10 +89,12 @@ struct SentNotesView: View {
                     .refreshable { await refreshAll() }
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sentScreen")
             .navigationTitle("Sent Notes")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    if !inactiveNotes.isEmpty {
+                    if !clearableNotes.isEmpty {
                         Button("Clear Inactive") { showingClearInactive = true }
                             .tint(BurnPonyTheme.dim)
                     }
@@ -80,9 +108,19 @@ struct SentNotesView: View {
                 Button("Remove", role: .destructive) { clearInactive() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Removes all burned and expired notes from this device. The server copies are already gone.")
+                Text(verbatim: clearInactiveMessage)
             }
             .task { await refreshAll() }
+            .onAppear { SavedCopyRetention.purgeExpired(in: modelContext) }
+            .sheet(item: $openedCopy) { copy in
+                SavedCopySheet(text: copy.text) {
+                    if let note = notes.first(where: { $0.id == copy.id }) {
+                        note.savedCopy = nil
+                        try? modelContext.save()
+                    }
+                    openedCopy = nil
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .bpNoteOpenedPush)) { _ in
                 Task { await refreshAll() }
             }
@@ -131,6 +169,11 @@ struct SentNotesView: View {
     }
 
     private func refreshAll() async {
+        #if DEBUG
+        // Screenshot runs show the seeded rows exactly as seeded: no status
+        // polling and no push registration against the server.
+        if DemoMode.isActive { return }
+        #endif
         await PushManager.registerPendingNotes(context: modelContext)
 
         // Skip everything that cannot change: burned and gone notes are
@@ -138,7 +181,7 @@ struct SentNotesView: View {
         // the management token exists only on this device, so nothing else
         // can ever extend its expiry. What remains is fetched concurrently,
         // so a full refresh costs one round trip regardless of list size
-        // (Diego measured the old serial loop at seconds for 12 notes).
+        // (a tester measured the old serial loop at seconds for 12 notes).
         let now = Date()
         var activeNotes: [SentNote] = []
         for note in notes {
@@ -208,12 +251,51 @@ struct SentNotesView: View {
         burnTarget = nil
     }
 
+    /// The Secure Enclave key use is the lock: decrypting makes the system
+    /// ask for Face ID, Touch ID or the passcode, and nothing opens without
+    /// it. Runs off the main thread because the decrypt call blocks while
+    /// the prompt is up.
+    private func openSavedCopy(_ note: SentNote) async {
+        guard let sealed = note.savedCopy else { return }
+        let noteID = note.id
+        var policyError: NSError?
+        if !LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError),
+           policyError?.code == LAError.Code.passcodeNotSet.rawValue {
+            errorMessage = String(localized: "Set a passcode to open saved copies.")
+            return
+        }
+        let reason = String(localized: "Unlock to read the saved copy")
+        let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+            Result { try SavedCopyCrypto.openWithDeviceKey(sealed, noteID: noteID, reason: reason) }
+        }.value
+        switch result {
+        case .success(let text):
+            openedCopy = OpenedCopy(id: noteID, text: text)
+        case .failure(let error):
+            if let copyError = error as? SavedCopyError, copyError == .cancelled { return }
+            errorMessage = String(localized: "This copy can't be opened on this device.")
+        }
+    }
+
     private var inactiveNotes: [SentNote] {
         notes.filter { $0.burned || $0.goneFromServer }
     }
 
+    /// Clear Inactive skips notes with a saved copy: removing them would
+    /// silently destroy the copies the feature exists to keep. Per-row
+    /// Remove still deletes a record and its copy.
+    private var clearableNotes: [SentNote] {
+        inactiveNotes.filter { $0.savedCopy == nil }
+    }
+
+    private var clearInactiveMessage: String {
+        let base = String(localized: "Removes all burned and expired notes from this device. The server copies are already gone.")
+        guard inactiveNotes.contains(where: { $0.savedCopy != nil }) else { return base }
+        return base + " " + String(localized: "Notes with a saved copy are kept. Delete a copy from the note itself.")
+    }
+
     private func clearInactive() {
-        for note in inactiveNotes {
+        for note in clearableNotes {
             LabelStore.remove(for: note.id)
             modelContext.delete(note)
         }
@@ -282,6 +364,12 @@ struct SentNoteRow: View {
                 }
                 if note.hasPassword { Image(systemName: "key.fill") }
                 if note.autoHideSeconds > 0 { Image(systemName: "timer") }
+                if note.savedCopy != nil {
+                    // Visible text, not just an icon, so the row reads as
+                    // something to tap.
+                    Label("Saved copy", systemImage: "doc.text")
+                        .foregroundStyle(BurnPonyTheme.active)
+                }
             }
             .font(.caption)
             .foregroundStyle(BurnPonyTheme.dim)
@@ -302,5 +390,54 @@ struct SentNoteRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Shows a decrypted saved copy. The text is dropped from the view whenever
+/// the scene is not active, so the app switcher snapshot never holds it.
+private struct SavedCopySheet: View {
+    let text: String
+    let onDelete: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                BurnPonyTheme.background.ignoresSafeArea()
+                VStack(spacing: 16) {
+                    ScrollView {
+                        if scenePhase == .active {
+                            Text(text)
+                                .textSelection(.enabled)
+                                .foregroundStyle(BurnPonyTheme.ink)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        }
+                    }
+                    .background(BurnPonyTheme.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Text("Delete saved copy")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .tint(BurnPonyTheme.danger)
+                    .buttonStyle(.bordered)
+                }
+                .padding(16)
+            }
+            .navigationTitle("Saved copy")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .tint(BurnPonyTheme.ember)
+                }
+            }
+        }
     }
 }
